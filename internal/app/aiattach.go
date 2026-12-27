@@ -16,7 +16,6 @@ import (
 	"github.com/Licoy/sshyard/internal/ai/agent"
 	"github.com/Licoy/sshyard/internal/ai/llm"
 	"github.com/Licoy/sshyard/internal/icons"
-	"github.com/Licoy/sshyard/internal/settings"
 	"github.com/Licoy/sshyard/locales"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
@@ -115,9 +114,8 @@ func attachData(name string, data []byte) (*aiAttach, error) {
 	return nil, &errAttach{func(m locales.Messages) string { return m.AiAttachUnsupported(name) }}
 }
 
-// addAttach attaches f to the pane's question, unless the question has
-// as many files as it takes, or they would weigh too much, or the pane's
-// agent cannot read it. It says why in a toast.
+// addAttach checks the draft's limits. An ACP agent's capabilities are
+// checked at send time, since even its first question can carry files.
 func (a *App) addAttach(cn *conn, f *aiAttach) {
 	if cn.ai.steer != nil {
 		return
@@ -128,8 +126,6 @@ func (a *App) addAttach(cn *conn, f *aiAttach) {
 		total += len(g.data)
 	}
 	switch {
-	case settings.IsACP(cn.ai.agent) && !f.text():
-		why = func(m locales.Messages) string { return m.AiAttachTextOnly(f.name) }
 	case len(cn.ai.attach) >= maxAttachments:
 		why = func(m locales.Messages) string { return m.AiAttachTooMany(strconv.Itoa(maxAttachments)) }
 	case total > maxAttachTotal:
@@ -200,7 +196,7 @@ func (a *App) attachDraft(cn *conn) func() bool {
 // image copied without text, as a screenshot. It leaves shorter text,
 // which the question takes as typed, and reports whether it took the
 // paste.
-func (a *App) pasteAttach(cn *conn, svc ui.Services, text string) bool {
+func (a *App) pasteAttach(cn *conn, svc *window, text string) bool {
 	formats := svc.ClipboardFormats()
 	if slices.Contains(formats, transfer.FileList) || slices.Contains(formats, transfer.URIList) {
 		if paths, err := svc.ReadClipboardData(transfer.FileList, transfer.URIList).Files(); err == nil && len(paths) > 0 {

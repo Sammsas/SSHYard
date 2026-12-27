@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path"
 	"strings"
 )
 
 var (
+	errParentNotDir      = errors.New("sftp: parent is not a directory")
 	ErrUnsafePath        = errors.New("sftp: symbolic link or unsafe path is not allowed")
 	ErrUnsafeDestination = errors.New("sftp: destination folder is writable by everyone")
 	ErrPartChanged       = errors.New("sftp: partial file identity changed")
@@ -117,7 +119,7 @@ func (c *Client) resolvePath(ctx context.Context, p string) (string, error) {
 			return "", ErrUnsafePath
 		}
 		if i < len(parts)-1 && !fi.IsDir() {
-			return "", errors.New("sftp: parent is not a directory")
+			return "", errParentNotDir
 		}
 	}
 	return p, nil
@@ -130,6 +132,46 @@ func (c *Client) checkTransferParent(ctx context.Context, p string) error {
 		_, err := c.ResolvePath(ctx, p)
 		return err
 	})
+}
+
+// UnsafeDestinationMode reports whether a destination folder's mode lets any
+// local user unlink or replace entries in it (world-writable without the
+// sticky bit, such as 0777).
+func UnsafeDestinationMode(mode fs.FileMode) bool {
+	return mode.Perm()&0o002 != 0 && mode&fs.ModeSticky == 0
+}
+
+// UnsafeDestinations lists the unique existing remote parent folders of the
+// file items in items that satisfy UnsafeDestinationMode, in the order first
+// encountered. Missing parents (created during enqueue) are skipped and checked
+// again when files are created.
+func (c *Client) UnsafeDestinations(ctx context.Context, items []Item) ([]string, error) {
+	seen := map[string]bool{}
+	var out []string
+	for _, it := range items {
+		if it.IsDir {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		dir := path.Clean(path.Dir(it.Dst))
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		fi, err := withCtx(ctx, func() (os.FileInfo, error) { return c.c.Stat(dir) })
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		if err != nil {
+			continue
+		}
+		if UnsafeDestinationMode(fi.Mode()) {
+			out = append(out, dir)
+		}
+	}
+	return out, nil
 }
 
 // checkParents is checkTransferParent with resolve checking one path.

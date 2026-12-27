@@ -42,6 +42,34 @@ type Modes struct {
 	// the other way round from xterm. It is the terminal's, set with
 	// SetBackspaceBS, which no program changes.
 	BackspaceBS bool
+	// KittyKeys are the kitty keyboard protocol flags in effect on the
+	// screen shown (CSI > flags u), only those the terminal supports
+	// (KittyDisambiguate).
+	KittyKeys int
+	// ModifyOtherKeys is xterm's modifyOtherKeys level (CSI > 4 ; n m).
+	ModifyOtherKeys int
+}
+
+// KittyDisambiguate is the kitty keyboard protocol flag that sends keys
+// with modifiers, and Esc, as CSI u, so Shift+Enter differs from Enter.
+// It is the only one supported.
+const KittyDisambiguate = 1
+
+// PromptSignal summarizes the prompt and command signals observed from
+// shell integration (OSC 133), primary-screen bracketed paste (?2004h/l)
+// and working-directory reports (OSC 7 / OSC 1337).
+type PromptSignal struct {
+	OSC133Seen   bool
+	PromptSeq    uint64 // OSC 133;A count
+	CmdStartSeq  uint64 // OSC 133;C count
+	CmdDoneSeq   uint64 // OSC 133;D count
+	CmdRunning   bool   // the last OSC 133 mark was C: a command runs
+	HasExitCode  bool
+	ExitCode     int
+	PasteSeen    bool   // primary screen ever enabled ?2004h
+	PasteEnable  uint64 // primary screen ?2004h transitions (false -> true)
+	PasteDisable uint64 // primary screen ?2004l transitions (true -> false)
+	CwdReports   uint64 // mirrors cwdReports
 }
 
 type cursor struct {
@@ -52,8 +80,19 @@ type cursor struct {
 	graphics    bool
 }
 
+// cursorAppearance is the screen's DECSCUSR override. Its zero value
+// leaves both shape and blinking to the user's preferences.
+type cursorAppearance struct {
+	shape    CursorStyle
+	explicit bool
+	steady   bool
+}
+
 type screen struct {
-	lines []Line
+	lines  []Line
+	cursor cursorAppearance
+	// keys is the screen's kitty keyboard flags stack, the top in effect.
+	keys []int
 }
 
 // Terminal is a terminal emulator. Write feeds it the output of a
@@ -77,25 +116,32 @@ type Terminal struct {
 	// scrollback, which a later resize that makes room brings back.
 	pushed int
 
-	cur         cursor
-	saved       cursor
-	savedAlt    cursor
-	top, bot    int // scroll region, inclusive
-	tabs        []bool
-	modes       Modes
-	style       CursorStyle
-	styleSet    bool // the program explicitly selected a shape with DECSCUSR
-	cursorBlink bool
-	title       string
-	cwd         string
-	cwdHost     string // the host the cwd report named
-	cwdReports  uint64 // how many directory reports came, the same one too
-	remoteHost  string // OSC 1337 RemoteHost's host
-	g0Graphics  bool
-	g1Graphics  bool
-	shiftOut    bool
-	lastRune    rune
-	joinNext    bool // the last rune printed was ZWJ
+	cur          cursor
+	saved        cursor
+	savedAlt     cursor
+	top, bot     int // scroll region, inclusive
+	tabs         []bool
+	modes        Modes
+	title        string
+	cwd          string
+	cwdHost      string // the host the cwd report named
+	cwdReports   uint64 // how many directory reports came, the same one too
+	remoteHost   string // OSC 1337 RemoteHost's host
+	osc133Seen   bool
+	promptSeq    uint64
+	cmdStartSeq  uint64
+	cmdDoneSeq   uint64
+	cmdRunning   bool // the last OSC 133 mark was C
+	hasExitCode  bool
+	exitCode     int
+	pasteSeen    bool
+	pasteEnable  uint64
+	pasteDisable uint64
+	g0Graphics   bool
+	g1Graphics   bool
+	shiftOut     bool
+	lastRune     rune
+	joinNext     bool // the last rune printed was ZWJ
 
 	// parser
 	csiBytes int
@@ -117,8 +163,8 @@ type Terminal struct {
 	outputBuf      [4]byte
 	outputLen      int
 	outputDecoder  *encoding.Decoder
-	// onlyOSC is set while a tmux passthrough payload is parsed: OSC 52
-	// and OSC 0/2 apply, and nothing else changes the screen.
+	// onlyOSC is set while a tmux passthrough payload is parsed: OSC 52,
+	// OSC 0/2 and OSC 133 apply, and nothing else changes the screen.
 	onlyOSC bool
 	// DCS, for tmux passthrough (ESC P tmux ; … ST). Other DCS is ignored.
 	dcs        []byte
@@ -176,8 +222,6 @@ func (t *Terminal) reset() {
 	t.savedAlt = cursor{}
 	t.top, t.bot = 0, t.rows-1
 	t.modes = Modes{CursorVisible: true, AutoWrap: true}
-	t.style, t.styleSet = CursorBlock, false
-	t.cursorBlink = true
 	t.g0Graphics, t.g1Graphics, t.shiftOut = false, false, false
 	t.resetTabs()
 	t.onlyOSC = false
@@ -260,12 +304,32 @@ func (t *Terminal) CwdHost() string {
 	return t.cwdHost
 }
 
+// PromptSignal returns the shell prompt and command signals seen so far.
+func (t *Terminal) PromptSignal() PromptSignal {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return PromptSignal{
+		OSC133Seen:   t.osc133Seen,
+		PromptSeq:    t.promptSeq,
+		CmdStartSeq:  t.cmdStartSeq,
+		CmdDoneSeq:   t.cmdDoneSeq,
+		CmdRunning:   t.cmdRunning,
+		HasExitCode:  t.hasExitCode,
+		ExitCode:     t.exitCode,
+		PasteSeen:    t.pasteSeen,
+		PasteEnable:  t.pasteEnable,
+		PasteDisable: t.pasteDisable,
+		CwdReports:   t.cwdReports,
+	}
+}
+
 // Modes returns the terminal's modes.
 func (t *Terminal) Modes() Modes {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	m := t.modes
 	m.AltScreen = t.altActive
+	m.KittyKeys = t.kittyKeys()
 	m.LinuxKeys = t.linuxKeys
 	m.BackspaceBS = t.bsKey
 	return m
@@ -539,6 +603,11 @@ func fitLine(l Line, cols int) Line {
 func (t *Terminal) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.write(p)
+}
+
+// write is Write under mu.
+func (t *Terminal) write(p []byte) (int, error) {
 	t.gen++
 	if t.outputEncoding != EncodingUTF8 {
 		return t.writeEncoded(p)
@@ -571,6 +640,36 @@ func (t *Terminal) Write(p []byte) (int, error) {
 
 // WriteString is Write for a string.
 func (t *Terminal) WriteString(s string) { t.Write([]byte(s)) }
+
+// ClearScreen clears the scrollback and the screen above the cursor's
+// line, which moves to the top, as Terminal.app's ⌘K and Kitty's
+// clear_terminal to_cursor do: the prompt stays and the shell, which
+// moves its cursor from where it is, goes on drawing there. A
+// full-screen program's alternate screen is left alone, which this would
+// break. It reports whether it cleared.
+func (t *Terminal) ClearScreen() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.altActive {
+		return false
+	}
+	t.eraseDisplay(3)
+	if y := t.cur.y; y > 0 {
+		// The lines above the cursor's go, and the cursor's line, with
+		// those below it, comes to the top.
+		lines := t.primary.lines
+		copy(lines, lines[y:])
+		for i := t.rows - y; i < t.rows; i++ {
+			lines[i] = newLine(t.cols, t.cur.pen)
+		}
+		// Keep the lines left on the screen at their absolute numbers.
+		t.dropped += y
+		t.cur.y = 0
+	}
+	t.cur.wrapPending = false
+	t.gen++
+	return true
+}
 
 // SetLineHook has hook told each line of the primary screen the cursor
 // leaves, by a line feed or by wrapping, as the line reads then: a line
@@ -838,6 +937,8 @@ func (t *Terminal) escape(b byte) {
 			t.tabs[t.cur.x] = true
 		}
 	case 'c':
+		// Monotonic prompt/cwd counters and seen flags are intentionally left
+		// untouched by reset() so callers never observe sequence rollbacks.
 		sb, dropped, title, cwd, cwdHost, remoteHost := t.scrollback, t.dropped, t.title, t.cwd, t.cwdHost, t.remoteHost
 		t.reset()
 		t.scrollback, t.dropped, t.title, t.cwd, t.cwdHost, t.remoteHost = sb, dropped, title, cwd, cwdHost, remoteHost

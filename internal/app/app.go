@@ -9,6 +9,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -26,14 +27,18 @@ import (
 	"github.com/Licoy/sshyard/internal/ai/audit"
 	"github.com/Licoy/sshyard/internal/ai/history"
 	"github.com/Licoy/sshyard/internal/ai/policy"
+	"github.com/Licoy/sshyard/internal/applog"
 	"github.com/Licoy/sshyard/internal/assets"
 	"github.com/Licoy/sshyard/internal/awake"
+	"github.com/Licoy/sshyard/internal/backup/folder"
 	"github.com/Licoy/sshyard/internal/forward"
 	"github.com/Licoy/sshyard/internal/highlight"
 	"github.com/Licoy/sshyard/internal/keychain"
 	"github.com/Licoy/sshyard/internal/layout"
 	"github.com/Licoy/sshyard/internal/localkeys"
 	"github.com/Licoy/sshyard/internal/netproxy"
+	"github.com/Licoy/sshyard/internal/rdp"
+	"github.com/Licoy/sshyard/internal/rdplaunch"
 	"github.com/Licoy/sshyard/internal/session"
 	"github.com/Licoy/sshyard/internal/settings"
 	"github.com/Licoy/sshyard/internal/termlog"
@@ -70,6 +75,15 @@ type Platform struct {
 	// MainWindowBackground and ActivateMainWindow run on the UI thread.
 	MainWindowBackground func() bool
 	ActivateMainWindow   func()
+	// HideMainWindow hides only the main window from the welcome page.
+	// Nil disables closing an empty workspace with the close-pane action.
+	HideMainWindow func()
+	// MainWindowPosition is where the main window's top-left corner is on
+	// the screen, for a tab torn out of it; nil can't tell.
+	MainWindowPosition func() (x, y int)
+	// RDPWorkArea reports the launch display's usable size in DIPs and
+	// pixels per DIP for the Windows RDP client. Nil means unknown.
+	RDPWorkArea func() (width, height int, scale float64)
 	// CacheDir is where files opened in another app are copied, the
 	// user's cache folder when "".
 	CacheDir string
@@ -79,7 +93,12 @@ type Platform struct {
 	// DataDir holds application metadata and encrypted credentials; it is required
 	// unless ResolveStorage supplies the persistent storage paths.
 	DataDir string
-	Version string
+	// LogsDir holds the local runtime diagnostic log when non-empty.
+	LogsDir string
+	// InstallStdLog routes Go's default logger to LogsDir as well as stderr
+	// while the app is open. Tests leave it false.
+	InstallStdLog bool
+	Version       string
 	// Secrets stores only the random master key; failures keep the app locked.
 	Secrets        keychain.Backend
 	SecretLockPath string
@@ -90,10 +109,11 @@ type Platform struct {
 	// SetTheme and SetLocale apply the user's choice to the window.
 	SetTheme  func(theme.Mode)
 	SetLocale func(tag string)
-	// PickFile shows the system's open dialog; it may block.
-	PickFile func(title string) (string, error)
+	// PickFile shows the system's open dialog; it may block. Optional
+	// extensions limit selectable file types; none accepts all files.
+	PickFile func(title string, extensions ...string) (string, error)
 	// PickFiles is PickFile choosing several files.
-	PickFiles func(title string) ([]string, error)
+	PickFiles func(title string, extensions ...string) ([]string, error)
 	// SaveFile shows the system's save dialog, at path to begin with; it
 	// may block. "" with no error is a cancel.
 	SaveFile func(title, path string) (string, error)
@@ -101,7 +121,7 @@ type Platform struct {
 	// begin with; it may block. "" with no error is a cancel.
 	PickFolder func(title, start string) (string, error)
 	// OpenWith lets the user choose the app that opens path, then opens
-	// it there; it may block. A cancel is no error. nil can't.
+	// it there. It may block and can report context.Canceled. nil can't.
 	OpenWith func(path, title string) error
 	// OpenWindow opens a window of its own showing spec's view, for the
 	// file editor; it may block, and is never called on a frame. nil
@@ -109,8 +129,8 @@ type Platform struct {
 	OpenWindow func(spec WindowSpec) Window
 	// Dial replaces net.Dialer, for tests.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
-	// HomeDir is where the local side of a files pane starts, and whose
-	// .ssh/config the import reads; "" is the user's home.
+	// HomeDir overrides the user's home for tests, including where the
+	// app looks for Downloads and .ssh/config.
 	HomeDir string
 	// LocalUser is the login name a host without one defaults to, as ssh
 	// does; "" is the user running the app.
@@ -128,6 +148,11 @@ type Platform struct {
 	// Relaunch quits the app and starts it again, unless the quit is
 	// cancelled; nil can't.
 	Relaunch func()
+	// OpenAtLogin reports whether the system starts the app as the user
+	// logs in, and SetOpenAtLogin changes it; both run on the UI thread.
+	// nil SetOpenAtLogin can't.
+	OpenAtLogin    func() bool
+	SetOpenAtLogin func(bool) error
 }
 
 // WindowSpec is a window the app opens beside the main one.
@@ -136,12 +161,29 @@ type WindowSpec struct {
 	Width, Height int
 	// StateKey remembers the window's size and place between launches.
 	StateKey string
-	View     func(*ui.Context)
+	View     func()
 	// Closing is asked when the user closes the window; false keeps it
 	// open. It runs on no frame.
 	Closing func() bool
 	// Closed is told once the window is gone.
 	Closed func()
+	// Workspace makes it a window of the workspace, as the main one is:
+	// its view draws the title bar, on the window's material, and the
+	// window's buttons where the system's are hidden, which Controls
+	// hands over; Maximized is told each time it is maximized or
+	// restored.
+	Workspace bool
+	Controls  func(WindowControls)
+	Maximized func(bool)
+	// FullScreen receives the native state and the request function
+	// when the window opens and when a transition completes.
+	FullScreen func(on bool, set func(bool))
+	// WatchTabKeys attaches the workspace's Windows menu-key handler on the UI thread.
+	WatchTabKeys func(hwnd uintptr)
+	// X and Y are where its top-left corner goes on the screen, when
+	// Placed; else the system places it.
+	X, Y   int
+	Placed bool
 }
 
 // Window is a window OpenWindow opened. Its methods may be called on no
@@ -171,13 +213,22 @@ type conn struct {
 	restorePending bool
 	restoredQuiet  bool
 	unattended     bool // no one watches it start: a login asking questions fails
+	noPreConnect   bool // dials without the host's pre-connect command; set before it starts
 	id             int
 	kind           layout.Kind
 	host           assets.Host
 	s              *session.Session
 	tv             *termView   // terminal panes
+	rd             *desktop    // remote desktop panes
 	fs             *filesState // files and editor panes (its SFTP client)
 	ed             *edWin      // editor windows
+	// wake is how a terminal's session asks for frames, drawn the main
+	// window's frame (App.frame) that last drew it (see paneWake)
+	wake  paneWake
+	drawn int
+	// wid is the id of the workspace window that last drew the pane, whose
+	// frames its session asks for (0 for the main one).
+	wid atomic.Int32
 	// handled is the failure a prompt was already shown for
 	handled error
 	// tried is, by a.typed key, the generation of the secret the last
@@ -218,12 +269,14 @@ type conn struct {
 	// (see shellStart); tmuxConn is the connect it was last seen at,
 	// tmuxUp when, and tmuxAt when the tmux session the terminal is in
 	// was last read (tmuxReading while it is); see watchTmux
-	start       *shellStart
-	container   bool // a container's shell, whose files are not the host's: none listed
-	tmuxConn    int
-	tmuxUp      time.Time
-	tmuxAt      time.Time
-	tmuxReading bool
+	start        *shellStart
+	container    bool          // a terminal running a container shell
+	dockerTarget *dockerTarget // runtime-only filesystem binding
+	changingDir  bool          // a cd to a path favorite asks whether the shell is idle
+	tmuxConn     int
+	tmuxUp       time.Time
+	tmuxAt       time.Time
+	tmuxReading  bool
 	// temp is the ID of the temporary host the pane was opened on, kept
 	// after it is saved as a host, so that what was typed for it goes
 	// when its last pane closes
@@ -242,12 +295,10 @@ type conn struct {
 	// metCompact drops the words of the metrics bar, for a pane too
 	// narrow for them (metricsCompact)
 	metCompact bool
+	// metW are the widths of the metrics bar's items by key, as laid out.
+	metW map[string]float32
 	// metW is the width each item of the metrics bar took when last
 	// shown, by key, for laying out the bar before it is shown;
-	// metShown is metCompact as the bar was last shown, the mode of the
-	// widths the last frame measured
-	metW     map[string]float32
-	metShown bool
 	// ai is set for an AI pane. It has no session of its own.
 	ai *aiState
 	// log is a terminal's session log while it is kept (startLog);
@@ -258,6 +309,8 @@ type conn struct {
 	autoLog  bool
 	// xfer is a terminal's ZMODEM and trzsz transfers (armTransfers).
 	xfer *xferPane
+	// cmd tracks command execution and background completion (watchCommands).
+	cmd cmdWatch
 }
 
 func (c *conn) item() layout.Item { return layout.Item{Kind: c.kind, ID: c.id} }
@@ -273,6 +326,9 @@ func (c *conn) close() {
 	if c.fs != nil {
 		c.fs.close()
 	}
+	if c.rd != nil {
+		c.rd.close()
+	}
 	if c.fw != nil {
 		c.fw.Stop()
 		return
@@ -287,6 +343,9 @@ type sessTarget struct{ s *session.Session }
 func (t sessTarget) Terminal() *vt.Terminal { return t.s.Term }
 func (t sessTarget) Resize(cols, rows int)  { t.s.Resize(cols, rows) }
 
+// ClearScreen tells a local console that the terminal cleared its screen.
+func (t sessTarget) ClearScreen() { t.s.ClearScreen() }
+
 // Write sends typed input without waiting for the connection.
 func (t sessTarget) Write(p []byte) (int, error) {
 	if err := t.s.Send(p); err != nil {
@@ -298,6 +357,10 @@ func (t sessTarget) Write(p []byte) (int, error) {
 // App is the interface's state. Its View runs on the UI thread; work in
 // the background posts its results with post.
 type App struct {
+	// winState is the workspace window being drawn, or between frames
+	// the one last focused (see windows.go): its tabs, its menus, its
+	// focus.
+	*winState
 	p          Platform
 	logo       *ui.Bitmap
 	settings   settings.Settings
@@ -307,8 +370,12 @@ type App struct {
 	keychainOK bool
 	unlock     unlockState
 	known      *session.KnownHosts
-	ws         *layout.Workspace
-	conns      map[int]*conn
+	rdpCerts   *rdp.KnownCerts
+	// rdpLauncher opens RDP hosts in the Windows client, made on first
+	// use; sysDesktops counts the clients running, by host ID. UI thread.
+	rdpLauncher *rdplaunch.Launcher
+	sysDesktops map[string]int
+	conns       map[int]*conn
 	// cwdSeq counts the directory reports of terminals
 	cwdSeq   int
 	nextConn int
@@ -335,43 +402,31 @@ type App struct {
 	rememberKeys map[string]localkeys.Remembered
 	// lk is what is kept about the keys of this computer; lkOn and lkMCP
 	// are settings.LocalKeys and LocalKeysMCP, read off the UI thread.
-	lk          *localkeys.State
-	lkOn, lkMCP atomic.Bool
-	upd         updater.Backend
+	lk           *localkeys.State
+	lkOn, lkMCP  atomic.Bool
+	agentSocket  agentSocketChoice // under mu
+	socketEditor agentSocketEditor
+	upd          updater.Backend
 
 	mu     sync.Mutex
 	queue  []func()
 	posted bool
 	closed bool
-	svc    ui.Services
+	svc    *window
 	live   bool
+	// waking is when what follows the clock is next read again (wake),
+	// and wakeOff calls that off.
+	waking  time.Time
+	wakeOff func()
 
 	attachmentPreview *aiAttachmentPreview
 
-	// interface state
-	page page
 	// pref is the settings page showing, prefSearch the settings' search
 	pref       prefPage
 	prefSearch prefSearchState
 	snippets   snippetState
 	// bc is the broadcast panel's state.
 	bc broadcastState
-	// tabStart is the first tab the title bar shows when not all fit, the
-	// others in its menu of more tabs; tabRoom the width they had
-	tabStart int
-	tabRoom  float32
-	// tabWheeled is set once the wheel moves the tabs shown, which then
-	// stay where it left them until another tab than tabKept is active;
-	// tabWheel is what of a touchpad's scroll has yet to move them by one
-	tabWheeled bool
-	tabKept    int
-	tabWheel   float32
-	// tabsOpen shows the popover of the tabs that do not fit
-	tabsOpen bool
-	// menu is the drop-down or context menu open (menuButton,
-	// contextMenu), ctx the context menu's place and entries
-	menu dropMenu
-	ctx  ctxMenu
 	// card is the sidebar host whose card shows, or soon will
 	card cardHover
 	// clearContent is set while the content shows the window's material,
@@ -385,6 +440,7 @@ type App struct {
 	usage       *usageState
 	docker      *dockerState
 	tmux        *tmuxState
+	services    *servicesState
 	hist        *historyState
 	sug         *suggestState // what the terminals complete from
 	listAsk     int           // the pane whose path list its shortcut asked for, 0 none
@@ -394,6 +450,14 @@ type App struct {
 	searchOpen  bool // the search shows its field across the toolbar
 	// newTabQuery is the search of the "+" menu's hosts, while it shows.
 	newTabQuery string
+	// editPaths is the host whose editor opens at its path favorites next
+	// (managePathFavorites), "" for none.
+	editPaths string
+	// sideHosts are the sidebar groups, hostOptions the names shared by
+	// host pickers. frame counts the main window's builds (paneWake).
+	sideHosts   hostsView
+	hostOptions hostChoiceList
+	frame       uint64
 	// ping is the hosts' latency the sidebar shows
 	ping pingState
 	// multi is the sidebar choosing several hosts and groups
@@ -439,19 +503,22 @@ type App struct {
 	sudoAsking   bool
 	sudoHold     focusHold
 	hostKey      *hostKeyAsk
+	certAsk      *desktopCertAsk // a remote desktop's certificate to trust
+	askingCert   bool
 	keyChange    *hostKeyChange
 	changingKey  bool
 	khQuery      string
 	askingKey    bool
-	field        welcomeField // the welcome page's dots
-	finding      bool
-	query        string
-	match        int
-	focusReq     int // session whose terminal takes the focus next frame
 	pct          map[int]*float32
 	langChoice   string
 	fontChoice   float64
 	keepChoice   float64
+	// the anti-idle settings as edited: the switch, the interval, the
+	// custom input's text and whether it is the one chosen
+	idleOn         bool
+	idleChoice     float64
+	idleSendText   string
+	idleSendCustom bool
 	// the terminal's row height and cell width, in percent, as edited
 	lineChoice, widthChoice float64
 	// toasts are shown at the next frame, said from outside one
@@ -464,17 +531,23 @@ type App struct {
 	filesEdgeChoice          int // where a files pane opens, by index
 	toolPanesChoice          int // how the rail opens its tools, by index
 	rightClickChoice         int // what a terminal's right click does, by index
+	termDropChoice           int // how dropped files on a remote terminal are sent, by index
 	completionChoice         int // how a terminal completes, by index
 	chromeMat, contentMat    int // the materials chosen, by materials' index
 	osc52KiB                 float64
 	clip                     clipGate
 	clipAsk                  *oscAsk
-	// xfer is the questions of the terminals' transfers, and xferOn
-	// settings.TerminalTransfers, read off the UI thread.
-	xfer   xferState
-	xferOn atomic.Bool
+	rdPaste                  *desktopPaste
+	// xfer is the questions of the terminals' transfers; xferZmodemOn and
+	// xferTrzszOn mirror settings.ZmodemEnabled/TrzszEnabled off the UI thread.
+	xfer         xferState
+	xferZmodemOn atomic.Bool
+	xferTrzszOn  atomic.Bool
 	// returnDirOn is settings.ReturnToFolder, read off the UI thread.
 	returnDirOn atomic.Bool
+	// preShell is the local shell pre-connect commands run in, read off
+	// the UI thread.
+	preShell atomic.Pointer[session.Shell]
 	// sbWidth is the sidebar's width; sbSeen and sbAt are its value last
 	// seen and since when, to save it once it rests.
 	sbWidth, sbSeen float32
@@ -488,12 +561,21 @@ type App struct {
 	fileClip *fileClip
 	// winSvc are the services of the editor windows, by their conn,
 	// which invalidate redraws too. Under mu.
-	winSvc map[int]ui.Services
-	// win is the window's buttons where the app draws them (see
-	// WindowControls), maximized whether the window is
-	win         *WindowControls
-	maximized   bool
-	updateCheck bool
+	winSvc map[int]*window
+	// wins are the workspace windows, the main one first, which is main;
+	// focusWin is the one last focused, nextWin the number of the last
+	// one opened. wsSvc are the services of the others, by their id,
+	// which invalidate redraws too. Under mu. quitting is set while the
+	// app quits: the windows close without asking, keeping their tabs; the
+	// system's thread reads it as a window closes.
+	wins            []*winState
+	main            *winState
+	focusWin        *winState
+	nextWin         int
+	wsSvc           map[int]*window
+	quitting        atomic.Bool
+	extQuitApproved bool
+	updateCheck     bool
 	// updEvery is the index of the update interval in its control;
 	// updProxy the updates' proxy choice in its select.
 	updEvery  int
@@ -514,23 +596,21 @@ type App struct {
 	hlForm    *hlRuleForm
 	hlEditing bool
 	hlHold    focusHold
-	// paneBounds are where the panes were last frame, by session
-	paneBounds map[int]ui.Rect
 	// barWidths are how wide the actions an actionBar keeps drew last
 	// frame, by bar and action
 	barWidths map[string]float32
-	// dropPreview is where a drag in progress would land, nil for none
-	dropPreview *dropTarget
 	// temps are the temporary hosts of quick connect, by ID, kept while a
 	// pane uses them and never saved; nextTemp numbers them
-	temps         map[string]assets.Host
-	nextTemp      int
-	quick         *quickForm
-	quicking      bool
-	quickHold     focusHold
-	migration     *migrationForm
-	migrationOpen bool
-	migrationHold focusHold
+	temps            map[string]assets.Host
+	quickIdentities  map[string]string // CLI identity paths, guarded by mu
+	nextTemp         int
+	quick            *quickForm
+	quicking         bool
+	quickHold        focusHold
+	migration        *migrationForm
+	migrationOpen    bool
+	migrationHold    focusHold
+	serverBoxReading atomic.Bool
 	// palette is the command palette, open while palette.open
 	palette paletteState
 	// recording is the action whose shortcut is being recorded, and
@@ -559,12 +639,18 @@ type App struct {
 	metMu     sync.Mutex
 	minimized bool
 	// metOn, metEvery and metMount are the settings controls.
-	// metMountFocus is set while the mount field has the keyboard, so
-	// leaving it or the settings page can save what was typed.
-	metOn         bool
-	metEvery      int
-	metMount      string
-	metMountFocus bool
+	metOn    bool
+	metEvery int
+	metMount string
+	// upMode is the uploaded files' permissions field, upModeFocus set
+	// while it has the keyboard; edForm is the external editors' sheet.
+	upMode      string
+	upModeFocus bool
+	// rzArgs and trzArgs are the terminal drag-and-drop upload flag fields.
+	rzArgs     string
+	trzArgs    string
+	edForm     *editorsForm
+	edFormOpen bool
 	// termCustom shows the terminal type setting's custom field, termText
 	// its text; termFocus is set while it has the keyboard (termTypeRow).
 	termCustom bool
@@ -575,8 +661,17 @@ type App struct {
 	newGate  func(mode func() policy.Mode, ask policy.Prompter) policy.Gate
 	newTools func(*conn) agent.Tools
 	newModel func(*conn) agent.Streamer
+	// cmdDoneMin is the selected index in settings.CommandDoneMinOptions.
+	cmdDoneMin int
+	// cmdProbe and cmdNow are test seams for watchCommands.
+	cmdProbe func(context.Context, *conn) (bool, error)
+	cmdNow   func() time.Time
 	// audit is one log for every pane, so concurrent writes share its lock.
 	audit *audit.Log
+	// appLog is SSHYard's local runtime diagnostic log when LogsDir is set.
+	appLogMu        sync.Mutex
+	appLog          *applog.Logger
+	stdLogInstalled bool
 	// aiRecent is the AI pane last used on a host, by host ID.
 	aiRecent map[string]int
 	aiLines  float64
@@ -608,10 +703,13 @@ type App struct {
 	// mcp is the agents' server on this computer (open API, MCP and
 	// skill); mcpAsk the
 	// risk notice shown before it is turned on, mcpPort the port as edited
-	mcp     mcpState
-	mcpAsk  *mcpAsk
-	mcpHold focusHold
-	mcpPort float64
+	mcp              mcpState
+	mcpAsk           *mcpAsk
+	mcpHold          focusHold
+	mcpPort          float64
+	mcpTreeQuery     string
+	mcpTreeCollapsed map[string]bool
+	mcpTreeView      hostsView
 	// closing is set while Close saves the layout, so each pane does not.
 	closing bool
 	// restoring is set while a saved layout is opened, so it is not saved
@@ -624,6 +722,12 @@ type App struct {
 	// localName is what local terminals are called, in the language of
 	// the last frame.
 	localName string
+	// Launch requests wait for startup and the app lock. The UI thread
+	// owns this state.
+	launchActions []func()
+	launchReady   bool
+	// login is the start at login (login.go).
+	login loginState
 	// logs is the session logs pane's.
 	logs logsState
 	// toolNames are what the tool panes are called, in the language of
@@ -676,7 +780,9 @@ type App struct {
 	// cloud is what this device knows of the places it backs up to, read
 	// once; cloudCtx ends their requests when the app closes. target is
 	// the backup location sheet open, remotes the sheet of a place's
-	// backups. gistAPI replaces GitHub's API, for tests.
+	// backups. gistAPI replaces GitHub's API, for tests. places are the
+	// sync clients' folders found here, once placesOK says they were
+	// looked for.
 	cloud         *cloudState
 	cloudCtx      context.Context
 	cloudStop     context.CancelFunc
@@ -686,11 +792,14 @@ type App struct {
 	remotes       *remoteList
 	listingRemote bool
 	gistAPI       string
+	places        []folder.Place
+	placesOK      bool
 }
 
 // New opens the app's data.
 func New(p Platform) (*App, error) {
-	a := &App{p: p, ws: layout.New(), conns: map[int]*conn{}, pool: session.NewPool(), typed: map[string]string{}, typedGen: map[string]int{}, skipKeys: map[string]bool{}, rememberKeys: map[string]localkeys.Remembered{}, lk: localkeys.Open(""), sections: map[string]*bool{}, temps: map[string]assets.Host{}, pct: map[int]*float32{}, fwds: map[string]*fwdRun{}, fwdOpen: map[string]bool{}, paneBounds: map[int]ui.Rect{}, metrics: map[string]*session.Collector{}, aiRecent: map[string]int{}}
+	a := &App{p: p, conns: map[int]*conn{}, pool: session.NewPool(), typed: map[string]string{}, typedGen: map[string]int{}, skipKeys: map[string]bool{}, rememberKeys: map[string]localkeys.Remembered{}, lk: localkeys.Open(""), sections: map[string]*bool{}, temps: map[string]assets.Host{}, pct: map[int]*float32{}, fwds: map[string]*fwdRun{}, fwdOpen: map[string]bool{}, metrics: map[string]*session.Collector{}, aiRecent: map[string]int{}, sysDesktops: map[string]int{}}
+	a.initWindows()
 	a.logo = appicon.Bitmap()
 	a.awake = awake.New(p.Awake)
 	a.settings = settings.Default()
@@ -743,6 +852,11 @@ func (a *App) loadData() error {
 			errs = append(errs, err)
 		}
 	}
+	if kc := path(rdp.KnownCertsFile); kc != "" {
+		if a.rdpCerts, err = rdp.OpenKnownCerts(kc); err != nil {
+			errs = append(errs, err)
+		}
+	}
 
 	return errors.Join(errs...)
 }
@@ -758,7 +872,8 @@ func (disabledUpdates) OnChange(func()) (off func()) { return func() {} }
 
 // copySecret puts the secret s on the clipboard, marked as confidential
 // where the platform can (Platform.CopySecret), else as any text.
-func (a *App) copySecret(c *ui.Context, s string) {
+func (a *App) copySecret(s string) {
+	c := ui.Current()
 	if a.p.CopySecret == nil || a.p.CopySecret(s) != nil {
 		c.WriteClipboard(s)
 	}
@@ -766,15 +881,23 @@ func (a *App) copySecret(c *ui.Context, s string) {
 
 func (a *App) syncChoices() {
 	a.lkOn.Store(a.settings.LocalKeys)
-	a.xferOn.Store(a.settings.TerminalTransfers)
-	a.returnDirOn.Store(a.settings.ReturnToFolder)
-	a.awake.SetEnabled(a.settings.KeepAwake)
 	a.lkMCP.Store(a.settings.LocalKeys && a.settings.LocalKeysMCP)
+	a.syncAgentSocket()
+	a.xferZmodemOn.Store(a.settings.ZmodemEnabled())
+	a.xferTrzszOn.Store(a.settings.TrzszEnabled())
+	a.returnDirOn.Store(a.settings.ReturnToFolder)
+	sh := a.shell(localID)
+	a.preShell.Store(&sh)
+	a.awake.SetEnabled(a.settings.KeepAwake)
+	a.syncMCPHosts(a.settings)
 	a.langChoice = a.settings.Language
 	a.fontChoice = float64(a.settings.TerminalFontSize)
 	a.lineChoice = float64(a.settings.TerminalLineHeight)
 	a.widthChoice = float64(a.settings.TerminalCharWidth)
 	a.keepChoice = float64(a.settings.KeepAliveSeconds)
+	a.idleChoice = float64(a.settings.AntiIdleSeconds)
+	a.idleSendText = a.settings.AntiIdleSend
+	a.idleSendCustom = !isIdlePreset(a.settings.AntiIdleSend)
 	a.concChoice = float64(a.settings.TransferConcurrency)
 	a.openMBChoice = float64(a.settings.OpenConfirmMB)
 	a.osc52KiB = float64(a.settings.OSC52MaxBytes >> 10)
@@ -783,7 +906,11 @@ func (a *App) syncChoices() {
 	a.metOn = a.settings.MetricsEnabled
 	a.metEvery = intervalIndex(a.settings.MetricsInterval)
 	a.updEvery = max(slices.Index(settings.UpdateIntervals, a.settings.UpdateIntervalHours), 0)
+	a.cmdDoneMin = max(slices.Index(settings.CommandDoneMinOptions, a.settings.CommandDoneMinSeconds), 0)
 	a.metMount = a.settings.MetricsMount
+	a.upMode = a.settings.UploadFileMode
+	a.rzArgs = a.settings.TerminalTransfer.RzArgs
+	a.trzArgs = a.settings.TerminalTransfer.TrzArgs
 	a.aiLines = float64(a.settings.AIContextLines)
 	a.aiDays = float64(a.settings.AIAuditRetentionDays)
 	a.aiWait = float64(a.settings.AIRequestTimeout)
@@ -822,9 +949,16 @@ func (a *App) ApplySettings(s settings.Settings) error {
 		}
 	}
 	a.settings = s
-	a.xferOn.Store(s.TerminalTransfers)
+	a.syncMCPHosts(s)
+	if idleSettingsChanged(old, s) {
+		a.syncIdleSend()
+	}
+	a.xferZmodemOn.Store(s.ZmodemEnabled())
+	a.xferTrzszOn.Store(s.TrzszEnabled())
 	if old.Background != s.Background {
 		a.background.preview = nil
+	}
+	if old.Background != s.Background || old.CompactTitleBar != s.CompactTitleBar || old.TabWidth != s.TabWidth {
 		a.invalidate()
 	}
 	for _, c := range a.conns {
@@ -836,7 +970,7 @@ func (a *App) ApplySettings(s settings.Settings) error {
 		all := settings.IsACP(c.ai.agent) && !oldACP.SameLaunch(newACP) ||
 			old.AIReviewProvider != s.AIReviewProvider || old.AIReviewKind != s.AIReviewKind ||
 			old.AIReviewModel != s.AIReviewModel || old.AIReviewStrictness != s.AIReviewStrictness ||
-			old.AIRedact != s.AIRedact || old.AIDefaultMode != s.AIDefaultMode
+			old.AIRedact != s.AIRedact
 		if all || c.ai.agent == "builtin" && !reflect.DeepEqual(providerIn(old, c.ai.provider), providerIn(s, c.ai.provider)) || !reflect.DeepEqual(providerIn(old, old.AIReviewProvider), providerIn(s, s.AIReviewProvider)) {
 			a.invalidateAI(c)
 		} else if c.ai.agent == "builtin" && old.MaxToolCalls() != s.MaxToolCalls() {
@@ -844,6 +978,10 @@ func (a *App) ApplySettings(s settings.Settings) error {
 			// continues, so the turn running is left to finish; an
 			// external agent counts its own calls.
 			c.ai.dirty = true
+		}
+		if old.AIDefaultMode != s.AIDefaultMode {
+			// A pane out of sight draws nothing that would refresh it.
+			a.refreshMode(c)
 		}
 	}
 	if s.Theme != old.Theme && a.p.SetTheme != nil {
@@ -863,10 +1001,23 @@ func (a *App) ApplySettings(s settings.Settings) error {
 			}
 		}
 	}
-	if s.TransferConcurrency != old.TransferConcurrency {
+	concurrencyChanged := s.TransferConcurrency != old.TransferConcurrency
+	uploadModeChanged := s.UploadFileMode != old.UploadFileMode
+	hiddenChanged := s.HideHiddenLocal != old.HideHiddenLocal || s.HideHiddenRemote != old.HideHiddenRemote
+	if concurrencyChanged || uploadModeChanged || hiddenChanged {
 		for _, c := range a.conns {
-			if c.fs != nil {
+			if c.fs == nil {
+				continue
+			}
+			if concurrencyChanged {
 				c.fs.transfers.SetConcurrency(s.TransferConcurrency)
+			}
+			if uploadModeChanged {
+				c.fs.transfers.SetUploadMode(s.UploadMode())
+			}
+			if hiddenChanged {
+				c.fs.remote.setShowHidden(!s.HideHiddenRemote)
+				c.fs.local.setShowHidden(!s.HideHiddenLocal)
 			}
 		}
 	}
@@ -889,6 +1040,9 @@ func (a *App) ApplySettings(s settings.Settings) error {
 	if s.UpdateProxy != old.UpdateProxy {
 		a.routeUpdates()
 	}
+	if !s.CommandDoneNotify && old.CommandDoneNotify {
+		a.clearCmdWatch()
+	}
 	a.syncChoices()
 	return nil
 }
@@ -906,6 +1060,10 @@ func (a *App) Start() {
 	}
 	if !a.ready() {
 		a.unlock.modal = true
+		if a.login.inTray {
+			// What keeps the app from starting is in its window.
+			a.activateMainWindow()
+		}
 		return
 	}
 	a.startIndependent()
@@ -930,17 +1088,17 @@ func (a *App) startIndependent() {
 	a.watchNetwork()
 	a.watchSleep()
 	a.loadLayout()
-	if a.settings.OpenLocalOnStart {
-		a.post(func() {
-			if len(a.ws.Tabs) == 0 {
-				a.OpenLocalTerminal()
-			}
-		})
-	}
 	if root, err := a.cacheDir(); err == nil {
 		go cleanCache(root)
 	}
 	a.startRenewalReminders()
+	a.post(func() {
+		a.launchReady = true
+		if len(a.launchActions) == 0 && a.settings.OpenLocalOnStart && len(a.ws.Tabs) == 0 {
+			a.OpenLocalTerminal()
+		}
+		a.openLaunches()
+	})
 }
 
 // post runs fn on the UI thread, without requiring a visible window.
@@ -971,8 +1129,11 @@ func (a *App) post(fn func()) {
 func (a *App) invalidate() {
 	a.mu.Lock()
 	svc, live := a.svc, a.live
-	wins := make([]ui.Services, 0, len(a.winSvc))
+	wins := make([]*window, 0, len(a.winSvc)+len(a.wsSvc))
 	for _, w := range a.winSvc {
+		wins = append(wins, w)
+	}
+	for _, w := range a.wsSvc {
 		wins = append(wins, w)
 	}
 	a.mu.Unlock()
@@ -1023,7 +1184,7 @@ func (a *App) Close() {
 	a.waitMCP()
 	if !a.closing {
 		a.closing = true
-		a.saveLayout()
+		a.flushLayout()
 	}
 	for _, c := range a.conns {
 		if c.kind == layout.AI {
@@ -1047,6 +1208,52 @@ func (a *App) Close() {
 		a.closeSecrets(a.kc)
 	}
 	a.unlock.ready.Store(false)
+	a.closeAppLog()
+}
+
+func (a *App) openAppLog() {
+	if a.p.LogsDir == "" {
+		return
+	}
+	a.appLogMu.Lock()
+	defer a.appLogMu.Unlock()
+	if a.appLog != nil {
+		return
+	}
+	lg, err := applog.Open(a.p.LogsDir, applog.Options{})
+	if err != nil {
+		log.Printf("sshyard: runtime log unavailable: %v", err)
+		return
+	}
+	a.appLog = lg
+	if a.p.InstallStdLog {
+		log.SetOutput(applog.Tee(lg, os.Stderr))
+		a.stdLogInstalled = true
+	}
+}
+
+func (a *App) closeAppLog() {
+	a.appLogMu.Lock()
+	lg := a.appLog
+	installed := a.stdLogInstalled
+	a.appLog = nil
+	a.stdLogInstalled = false
+	a.appLogMu.Unlock()
+	if installed {
+		log.SetOutput(os.Stderr)
+	}
+	if lg != nil {
+		_ = lg.Close()
+	}
+}
+
+func (a *App) logEvent(level, component, message string, fields map[string]any) {
+	a.appLogMu.Lock()
+	lg := a.appLog
+	a.appLogMu.Unlock()
+	if lg != nil {
+		lg.Event(level, component, message, fields)
+	}
 }
 
 // Open where a new session goes.
@@ -1068,10 +1275,25 @@ func (a *App) OpenFiles(hostID string, at openAt, from *conn) (int, error) {
 }
 
 func (a *App) open(hostID string, kind layout.Kind, at openAt, from *conn) (int, error) {
-	if ex := a.singleAt(kind, at); ex != nil {
-		return a.reuse(ex, hostID, 0)
+	return a.openIn(hostID, kind, at, from, "")
+}
+
+// openIn is open, with dir the folder a terminal starts in (makeConnIn).
+func (a *App) openIn(hostID string, kind layout.Kind, at openAt, from *conn, dir string) (int, error) {
+	if kind == layout.Terminal && a.systemDesktop() {
+		// An RDP host's "terminal" is its desktop, here in the Windows client.
+		if h, ok := a.host(hostID); ok && isDesktop(h) {
+			return 0, a.openSystemDesktop(h)
+		}
 	}
-	c, err := a.makeConn(hostID, kind, 0)
+	var target *dockerTarget
+	if kind == layout.Files && from != nil && from.host.ID == hostID {
+		target = from.dockerTarget
+	}
+	if ex := a.singleAt(kind, at); ex != nil {
+		return a.reuseTarget(ex, paneTarget{hostID: hostID, docker: target}, 0)
+	}
+	c, err := a.makeConnIn(hostID, kind, 0, dir)
 	var inUse *serialInUseError
 	if errors.As(err, &inUse) {
 		// A serial port opens once: its pane is the host's terminal.
@@ -1081,6 +1303,7 @@ func (a *App) open(hostID string, kind layout.Kind, at openAt, from *conn) (int,
 	if err != nil {
 		return 0, err
 	}
+	c.dockerTarget = target
 	a.place(c, at)
 	return c.id, nil
 }
@@ -1088,6 +1311,13 @@ func (a *App) open(hostID string, kind layout.Kind, at openAt, from *conn) (int,
 // makeConn builds a pane and registers it. It does not place or start it.
 // An AI pane gets no SSH session.
 func (a *App) makeConn(hostID string, kind layout.Kind, link int) (*conn, error) {
+	return a.makeConnIn(hostID, kind, link, "")
+}
+
+// makeConnIn is makeConn, with dir the folder a terminal starts in: this
+// computer's for a local one, the server's for an SSH one, in place of the
+// host's own and of its tmux session, which has folders of its own.
+func (a *App) makeConnIn(hostID string, kind layout.Kind, link int, dir string) (*conn, error) {
 	if !a.ready() {
 		return nil, keychain.ErrLocked
 	}
@@ -1102,6 +1332,17 @@ func (a *App) makeConn(hostID string, kind layout.Kind, link int) (*conn, error)
 	if isStream(h) && kind != layout.Terminal && kind != layout.AI {
 		return nil, errTerminalOnly
 	}
+	if isDesktop(h) {
+		// A remote desktop is all an RDP host opens: its "terminal".
+		if kind == layout.Terminal {
+			kind = layout.Desktop
+		}
+		if kind != layout.Desktop {
+			return nil, errDesktopOnly
+		}
+	} else if kind == layout.Desktop {
+		return nil, errDesktopOnly
+	}
 	if kind == layout.Terminal {
 		if ex := a.serialPane(h); ex != nil {
 			return nil, &serialInUseError{ex}
@@ -1111,6 +1352,11 @@ func (a *App) makeConn(hostID string, kind layout.Kind, link int) (*conn, error)
 	c := &conn{id: a.nextConn, kind: kind, host: h}
 	if isTemp(h.ID) {
 		c.temp = h.ID
+	}
+	if kind == layout.Desktop {
+		c.rd = a.newDesktop(c, h)
+		a.conns[c.id] = c
+		return c, nil
 	}
 	if kind == layout.AI {
 		agentName := a.settings.AIDefaultAgent
@@ -1140,13 +1386,22 @@ func (a *App) makeConn(hostID string, kind layout.Kind, link int) (*conn, error)
 	}
 	if kind == layout.Terminal {
 		opts.Dir = h.TerminalDir
+		if isLocal(h.ID) || dir != "" {
+			opts.Dir = dir
+		}
 		if !opts.Local && !isStream(h) {
-			c.start = &shellStart{host: h.Tmux, dir: h.TerminalDir, startup: h.Startup}
+			c.start = &shellStart{host: h.Tmux, dir: opts.Dir, startup: h.Startup}
+			if dir != "" {
+				c.start.host = ""
+			}
 			opts.Start = a.shellStartCmd(c)
 		}
 	}
 	c.s = session.New(cfg, opts, 80, 24)
 	c.s.OnChange = a.invalidate
+	if kind == layout.Terminal {
+		c.s.OnChange = func() { c.wake.ask(func() { a.invalidateWin(int(c.wid.Load())) }, afterFunc) }
+	}
 	if kind != layout.Terminal {
 		c.fs = a.newFiles()
 		c.fs.transfers.Client = a.transferClient(c)
@@ -1163,6 +1418,8 @@ func (a *App) makeConn(hostID string, kind layout.Kind, link int) (*conn, error)
 		a.spaceTerm(c.tv)
 		a.armOSC52(c)
 		a.armTransfers(c)
+		a.armExitClose(c)
+		c.s.SetIdleSend(idleSendFor(a.settings, h))
 		if a.termSeq == nil {
 			a.termSeq = map[string]int{}
 		}
@@ -1198,6 +1455,20 @@ func (a *App) startConn(c *conn) {
 	if c.temp == "" {
 		a.store.Touch(c.host.ID)
 	}
+	if c.rd != nil {
+		if a.connectionNeedsSecrets(c.host) {
+			c.waitingSecrets = true
+			a.withSecrets(func() {
+				if a.conns[c.id] == c {
+					c.waitingSecrets = false
+					c.rd.start()
+				}
+			})
+		} else {
+			c.rd.start()
+		}
+		return
+	}
 	if c.s != nil {
 		if a.connectionNeedsSecrets(c.host) {
 			c.waitingSecrets = true
@@ -1219,17 +1490,22 @@ func (a *App) connectionNeedsSecrets(h assets.Host) bool {
 	if a.unlocked() || !a.unlock.stored || isLocal(h.ID) {
 		return false
 	}
-	if h.SSH() && h.Startup {
-		return true // its startup commands are typed once the shell starts
+	if h.SSH() && (h.Startup || h.PreConnect) {
+		return true // its startup or pre-connect commands are read first
 	}
 	path, _ := a.store.JumpPath(h.ID)
 	path = append(path, h)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, hop := range path {
+		if hop.SSH() && hop.OTPID != "" {
+			return true
+		}
 		switch hop.Auth {
 		case assets.AuthKey:
-			return true
+			if !isTemp(hop.ID) {
+				return true
+			}
 		case assets.AuthCredential:
 			cr, ok := a.store.Credential(hop.CredentialID)
 			if !ok || cr.Kind != assets.CredPassword || a.typed[keychain.Cred(cr.ID, keychain.Password)] == "" {
@@ -1253,7 +1529,6 @@ func (a *App) connectionNeedsSecrets(h assets.Host) bool {
 func (a *App) hostConfig(h assets.Host, c *conn, creds func(context.Context) (session.Credentials, error)) session.Config {
 	cfg := session.Config{
 		Pool:        a.pool,
-		Key:         a.poolKey(h),
 		Name:        h.Label(),
 		ID:          h.ID,
 		Addr:        h.Addr(),
@@ -1262,8 +1537,11 @@ func (a *App) hostConfig(h assets.Host, c *conn, creds func(context.Context) (se
 		Dial:        a.p.Dial,
 		Credentials: creds,
 		Ask:         a.challengeAsker(c),
+		PreConnect:  a.preConnect(h, c),
+		Timeout:     time.Duration(h.ConnectTimeout) * time.Second,
 	}
 	path, err := a.store.JumpPath(h.ID)
+	a.setPoolKey(&cfg, h, path)
 	if err != nil && !errors.Is(err, assets.ErrNotFound) {
 		cfg.Dial = func(context.Context, string, string) (net.Conn, error) { return nil, err }
 		return cfg
@@ -1271,6 +1549,7 @@ func (a *App) hostConfig(h assets.Host, c *conn, creds func(context.Context) (se
 	for _, j := range path {
 		cfg.Jumps = append(cfg.Jumps, session.Hop{
 			Name: j.Label(), ID: j.ID, Addr: j.Addr(), User: j.User, HostKey: a.known.Callback(),
+			Timeout:     time.Duration(j.ConnectTimeout) * time.Second,
 			Credentials: func(context.Context) (session.Credentials, error) { return a.credentials(c, j) },
 		})
 	}
@@ -1309,23 +1588,33 @@ func (a *App) proxyDialer(px assets.Proxy) *netproxy.Dialer {
 // every jump host before it, each with who and where it logs in as, how,
 // and through which proxy, so that editing any of them connects anew.
 func (a *App) poolKey(h assets.Host) string {
+	var cfg session.Config
+	path, _ := a.store.JumpPath(h.ID)
+	a.setPoolKey(&cfg, h, path)
+	return cfg.Key
+}
+
+func (a *App) setPoolKey(cfg *session.Config, h assets.Host, path []assets.Host) {
 	key := a.hopKey(h)
-	if len(h.JumpChain) > 0 {
-		path, err := a.store.JumpPath(h.ID)
-		if err != nil || h.ID == "" {
-			// Not saved, or a bad chain: the IDs, as the dial will fail.
-			return key + "|" + strings.Join(h.JumpChain, ",")
-		}
-		for _, j := range path {
-			key += "|" + a.hopKey(j)
-		}
+	agent := usesAgent(h)
+	if len(h.JumpChain) > 0 && len(path) == 0 {
+		// Not saved, or a bad chain: the IDs, as the dial will fail.
+		key += "|" + strings.Join(h.JumpChain, ",")
 	}
-	return key
+	for _, j := range path {
+		key += "|" + a.hopKey(j)
+		agent = agent || usesAgent(j)
+	}
+	cfg.Key = key
+	if session.AgentSocketSupported && agent {
+		cfg.RefreshAgent = func() (string, string) { return a.agentConnection(key) }
+		cfg.Key, cfg.AgentSocket = cfg.RefreshAgent()
+	}
 }
 
 // hopKey is one hop of poolKey.
 func (a *App) hopKey(h assets.Host) string {
-	key := h.ID + "|" + h.User + "@" + h.Addr() + "|" + string(h.Auth) + "|" + h.CredentialID
+	key := h.ID + "|" + h.User + "@" + h.Addr() + "|" + string(h.Auth) + "|" + h.CredentialID + "|" + h.OTPID
 	if cr, ok := a.store.Credential(h.CredentialID); ok && h.Auth == assets.AuthCredential {
 		key += ":" + cr.User + ":" + string(cr.Kind)
 	}
@@ -1386,9 +1675,17 @@ func (a *App) credentials(c *conn, h assets.Host) (session.Credentials, error) {
 		return a.typed[key]
 	}
 	var out session.Credentials
+	var err error
 	switch h.Auth {
 	case assets.AuthPassword, assets.AuthKey:
-		return a.hostCredentials(h, typed)
+		if h.Auth == assets.AuthKey && isTemp(h.ID) {
+			out, err = a.quickIdentityCredentials(h.ID, typed)
+		} else {
+			out, err = a.hostCredentials(h, typed)
+		}
+		if err != nil {
+			return out, err
+		}
 	case assets.AuthAgent:
 		out.Agent = true
 	case assets.AuthNone:
@@ -1450,7 +1747,27 @@ func (a *App) credentials(c *conn, h assets.Host) (session.Credentials, error) {
 			a.localKeyCredentials(&out, h, typed)
 		}
 	}
+	if err := a.attachOTP(&out, h); err != nil {
+		return out, err
+	}
 	return out, nil
+}
+
+// attachOTP loads h's configured TOTP secret into out when h is an SSH host
+// with OTP enabled.
+func (a *App) attachOTP(out *session.Credentials, h assets.Host) error {
+	if !h.SSH() || h.OTPID == "" {
+		return nil
+	}
+	b, err := a.kc.Get(keychain.Cred(h.OTPID, keychain.OTP))
+	if err != nil {
+		if errors.Is(err, keychain.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	out.OTPSecret = b
+	return nil
 }
 
 // localKeyPrompt is where the passphrase typed for the key of this
@@ -1489,7 +1806,9 @@ func (a *App) localKeyCredentials(out *session.Credentials, h assets.Host, typed
 	}
 	out.LocalKeys = f.Keys
 	out.OnKey = func(id string) {
-		a.lk.SetLast(h.ID, id)
+		if !isTemp(h.ID) {
+			a.lk.SetLast(h.ID, id)
+		}
 		a.rememberOnLogin(id)
 	}
 }
@@ -1502,6 +1821,12 @@ func (a *App) closeSoon(id int) {
 
 // CloseSession closes a pane, terminal or files, and its connection.
 func (a *App) CloseSession(id int) {
+	if c := a.conns[id]; c != nil {
+		a.closeItems([]layout.Item{c.item()})
+	}
+}
+
+func (a *App) closeSession(id int) {
 	c := a.conns[id]
 	if c == nil {
 		return
@@ -1518,18 +1843,31 @@ func (a *App) CloseSession(id int) {
 // finishCloseSession removes a pane after its history has been saved.
 func (a *App) finishCloseSession(c *conn) {
 	id := c.id
+	defer a.enterOf(id)()
 	a.clip.forget(id)
 	if a.clipAsk != nil && a.clipAsk.pane == id {
 		a.clipAsk = nil
 	}
+	if a.rdPaste != nil && a.rdPaste.d == c.rd {
+		a.cancelDesktopPaste()
+	}
 	a.dropXferAsk(id)
+	if a.screen.id == id {
+		a.leaveDesktopScreen()
+	}
 	a.keepRailWidth(c)
+	if c.kind == layout.Services || a.services != nil && a.services.conn == id {
+		a.services = nil
+	}
 	t, _ := a.ws.Locate(id)
 	active := t != nil && t == a.ws.ActiveTab()
+	held := active && t.Focused().ID == id
 	a.ws.Close(id)
 	delete(a.conns, id)
 	if c.kind == layout.Files && active && a.ws.ActiveTab() == t {
 		a.focusFirstTerminal(t)
+	} else if held {
+		a.refocusAfterClose(t)
 	}
 	if c.kind == layout.Broadcast {
 		// Typing goes to several terminals only while the pane shows.
@@ -1540,6 +1878,7 @@ func (a *App) finishCloseSession(c *conn) {
 	// Copies go here, not in the goroutine. RemoveAll unlinks the file
 	// before the folder, and c.close waits on the session.
 	if c.fs != nil {
+		c.fs.stopExternalEdits()
 		c.fs.copies.close()
 	}
 	if c.ed != nil {
@@ -1567,6 +1906,23 @@ func (a *App) focusFirstTerminal(t *layout.Tab) {
 	}
 	t.Focus = first.ID
 	a.focusReq = first.Item.ID
+}
+
+// refocusAfterClose passes the keyboard on once the focused pane of the
+// shown tab t closed, so typing goes on without a click: in t, to its
+// terminal opened first unless t already falls back on a terminal; with
+// t gone, to the focused pane of the tab shown in its place.
+func (a *App) refocusAfterClose(t *layout.Tab) {
+	nt := a.ws.ActiveTab()
+	if nt == nil {
+		return
+	}
+	if nt == t {
+		if c := a.conns[t.Focused().ID]; c == nil || c.kind != layout.Terminal {
+			a.focusFirstTerminal(t)
+		}
+	}
+	a.focusReq = nt.Focused().ID
 }
 
 // releaseTermNo forgets a host's pane numbers once its last terminal
@@ -1598,6 +1954,29 @@ func (a *App) focusedPane() *conn {
 		return a.conns[t.Focused().ID]
 	}
 	return nil
+}
+
+// hostsView keeps what hostsBy found for a store, at its Rev, and a
+// query, so that a frame does not sort and group every host again.
+type hostsView struct {
+	st      *assets.Store
+	rev     uint64
+	query   string
+	favs    []assets.Host
+	groups  []string
+	byGroup map[string][]assets.Host
+}
+
+// get is hostsBy(st, query), found again only once either changed. The
+// slices are shared from frame to frame: callers must not change them.
+func (v *hostsView) get(st *assets.Store, query string) (favorites []assets.Host, groups []string, byGroup map[string][]assets.Host) {
+	// Rev is read first: a change while hostsBy reads is found again
+	// next time.
+	if rev := st.Rev(); v.byGroup == nil || v.st != st || v.rev != rev || v.query != query {
+		v.favs, v.groups, v.byGroup = hostsBy(st, query)
+		v.st, v.rev, v.query = st, rev, query
+	}
+	return v.favs, v.groups, v.byGroup
 }
 
 // hostsBy groups the hosts the sidebar shows, filtered by the search.

@@ -13,22 +13,32 @@ SSHYardは、macOS、Windows、Linux向けのネイティブデスクトップSS
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/terminal-ai-assistant.webp" alt="ターミナルとAIアシスタント" width="100%"><br>
-      ターミナルとAIアシスタント
+      <img src="docs/screenshots/en/system-monitor.webp" alt="左にターミナル、右にシステムモニターのペインを表示した SSHYard" width="100%"><br>
+      システムモニター
     </td>
     <td width="50%" align="center">
-      <img src="docs/sftp-file-manager.webp" alt="SFTPファイルマネージャー" width="100%"><br>
-      SFTPファイルマネージャー
+      <img src="docs/screenshots/en/general-settings.webp" alt="言語メニューを開いた、ライトモードの SSHYard の一般設定" width="100%"><br>
+      設定
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/system-monitor.webp" alt="システムモニター" width="100%"><br>
-      システムモニター
+      <img src="docs/screenshots/en/acp-agents.webp" alt="Claude Code、Codex、Grok が並ぶ SSHYard の「ACPエージェントを設定」ダイアログ" width="100%"><br>
+      ACP エージェント
     </td>
     <td width="50%" align="center">
-      <img src="docs/ai-assistant-settings.webp" alt="AIアシスタントの設定" width="100%"><br>
-      AIアシスタントの設定
+      <img src="docs/screenshots/en/mcp-skill.webp" alt="公開API、許可するホスト、MCP エンドポイント、スキルが並ぶ SSHYard の MCP / スキル設定" width="100%"><br>
+      MCP / スキル
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/en/split-workspace.webp" alt="2 つの SSH ターミナル、SFTP ファイル一覧、ローカルターミナルに分割した SSHYard のタブ" width="100%"><br>
+      分割ペイン
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/en/terminal-ai-assistant.webp" alt="左にターミナル（1 つは top を実行中）、右にホストのリソース使用状況を報告する AI アシスタントを表示した SSHYard" width="100%"><br>
+      ターミナルと AI
     </td>
   </tr>
 </table>
@@ -38,16 +48,21 @@ SSHYardは、macOS、Windows、Linux向けのネイティブデスクトップSS
 - **ターミナル**
   - タブ、ペイン分割、ターミナル内検索。タブは並べ替えと名前の変更が可能
   - トゥルーカラー、全角文字、入力メソッドに対応し、tmux、vim、htopでマウス操作が可能
-  - 10種類の内蔵カラースキームと`.itermcolors`のインポート、キーワードのハイライト、行番号とタイムスタンプ、カーソル・行の高さ・文字幅の調整
+  - 10種類の内蔵カラースキームと iTerm2（`.itermcolors`）および Xshell（`.scs`）のインポート、キーワードのハイライト、行番号とタイムスタンプ、カーソル・行の高さ・文字幅の調整
   - 多数の出力エンコーディングをホストごとに設定可能、⌘ / Ctrl + クリックでターミナル内のURLを開く、⌥ / Alt + ドラッグで矩形選択
-  - 入力中にホストのシェル履歴からコマンドを提案し、→ または End で確定、フォルダ内のファイル一覧からパスを補完
-  - SSHに加えてTelnet、シリアルポート、ローカルターミナルに対応（WindowsではPowerShell、CMD、Git Bash、WSLを選択可能）
+  - 入力中にホストのシェル履歴からコマンドを提案し、変更可能なショートカット（既定は → または End）で確定、フォルダ内のファイル一覧からパスを補完
+  - SSHに加えてTelnet、RDPリモートデスクトップ、ADB（Androidデバイス）、シリアルポート、ローカルターミナルに対応（WindowsではPowerShell、CMD、Git Bash、WSLを選択可能）
+  - Windowsのリモートデスクトップ（RDP）をタブ、分割ペイン、全画面で表示。解像度の自動調整、テキスト共有、確認後のローカルファイルの貼り付け、TLSとネットワークレベル認証、プロキシやSSH踏み台経由の接続に対応
+  - Windowsでは、RDPホストをシステム付属の「リモート デスクトップ接続」で開くことも可能。保存したパスワードを使い、プロキシや踏み台経由にも対応
+  - `sshyard --path <フォルダー>`、または Finder でフォルダーの「このアプリケーションで開く → SSHYard」を選んで、指定したフォルダーにローカルターミナルを開く。アプリ実行中なら既存のウィンドウで開きます
   - 同じホストのペイン間で接続を共有し、自動再接続にも対応。ネットワークの切り替えやスリープ解除の直後に再接続し、元のフォルダーに戻ります
+  - オプションのアイドル切断防止：SSH または Telnet のターミナルで一定時間入力がないと、空のプロンプトで Enter（または任意のキー）を自動送信し、シェルの `TMOUT` や踏み台のアイドルタイムアウトによる切断を防ぎます。全体でもホストごとにも設定できます
 
 - **ワークスペース**
-  - システムモニター、プロセスの使用状況、ホストの詳細、Docker、tmux、スニペット、コマンド履歴、コマンドの一斉送信、セッションログはドラッグできるペインで、任意のペインの横や別のタブに配置可能
+  - システムモニター、プロセスの使用状況、ホストの詳細、Docker、tmux、システムサービス、スニペット、コマンド履歴、コマンドの一斉送信、セッションログはドラッグできるペインで、任意のペインの横や別のタブに配置可能
   - 再接続後に元のセッションへ戻るtmuxセッション管理
   - Dockerコンテナーとイメージの詳細とリソース使用量を表示し、コンテナーの起動・停止も可能
+  - systemdサービスの状態とログを表示し、開始・停止・再起動や自動起動の設定も可能
   - 入力の同期に対応したコマンドの一斉送信と、テキストまたは生データ形式のセッションログ
   - コマンドパレットとカスタマイズ可能なショートカット、ウィンドウと分割レイアウトの記憶
 
@@ -60,7 +75,7 @@ SSHYardは、macOS、Windows、Linux向けのネイティブデスクトップSS
   - 一時停止、再開、再試行ができ、転送中はコンピューターをスリープさせない転送キュー
 
 - **AIアシスタント**
-  - ホストごとの専用アシスタントからコマンド実行やファイル編集が可能。SSH、Telnet、シリアル、ローカルターミナルのいずれでも使え、会話はホストごとに保存
+  - ホストごとの専用アシスタントからコマンド実行やファイル編集が可能。SSH、Telnet、ADB、シリアル、ローカルターミナルのいずれでも使え、会話はホストごとに保存
   - AIプロバイダーへの接続、またはこのコンピューターで自動検出したACPエージェント（Claude Code、Codex、Grok、Gemini CLIなど）の利用。複数を同時に追加でき、それぞれが対応するモデルと思考レベルを選べます。作業は常にリモートホスト上で行われます
   - 画像やファイルを貼り付けて添付
   - 「確認」「審査」「フルアクセス」の各モードと、審査モデル・1ターンのツール呼び出し上限・リクエストのタイムアウトの設定
@@ -71,7 +86,7 @@ SSHYardは、macOS、Windows、Linux向けのネイティブデスクトップSS
   - Claude CodeとCodex向けのスキルをワンクリックで設定、エージェントアクセスは初期状態で無効
 
 - **ホストと認証情報**
-  - SSH設定からのインポート、Xshell、MobaXterm、PuTTYなど10種類のクライアントからの移行、テキストでの一括インポート、または`user@host:port`でのクイック接続
+  - SSH設定からのインポート、Xshell、MobaXterm、PuTTYなど12種類のクライアントからの移行、テキストでの一括インポート、または`user@host:port`でのクイック接続
   - パスワード、OpenSSH / PEM / PuTTY鍵、OpenSSH証明書、SSHエージェント、パスワードなしのログインに対応
   - 階層に制限のないグループ、ドラッグでの整理、複数選択と遅延測定
   - ホストごとのプロバイダー、更新周期、メモの記録と、更新前のリマインダー
@@ -79,11 +94,12 @@ SSHYardは、macOS、Windows、Linux向けのネイティブデスクトップSS
 
 - **バックアップと復元**
   - ホスト、認証情報、スニペット、設定をパスワードで暗号化してバックアップし、別のデバイスで復元
-  - ローカル、WebDAV、S3互換ストレージ、シークレットGitHub Gistに保存
+  - ローカル、WebDAV、S3互換ストレージ、シークレットGitHub Gist、またはiCloud Drive・OneDrive・Dropboxなどの同期フォルダーに保存
   - 手動・定期バックアップと、保持数の設定
 
 - **ネットワーク**
   - 多段の踏み台ホストとHTTP / SOCKS5プロキシ。AIプロバイダーと更新確認でもプロキシを利用可能
+  - OTPシークレットを保存し、SSHログイン時にワンタイムコードを自動入力。踏み台ホスト、自動転送、MCP接続にも対応
   - ローカル、リモート、動的ポート転送
 
 - **日々の使いやすさ**
@@ -96,9 +112,9 @@ SSHYardは、macOS、Windows、Linux向けのネイティブデスクトップSS
 
 SSHYardはrootや`sudo`を使わず、通常のデスクトップユーザーとして実行してください。認証情報の保存とロック解除には、libsecret 0.19以降（`libsecret-1.so.0`）、現在のユーザーのセッションD-Bus、そして利用可能でロック解除された[Secret Service](https://specifications.freedesktop.org/secret-service/latest/)プロバイダー（デスクトップに設定済みのGNOME Keyringやその他の互換プロバイダーなど）が必要です。libsecretをインストールしただけでは、実行中のSecret Serviceは用意されません。システムのサービスにはSSHYardのマスターキーだけが保存され、認証情報はローカルの`secrets.enc`に暗号化されたまま残ります。
 
-- **Debian / Ubuntu：** `.deb`はGTKに加えて`libsecret-1-0 (>= 0.19)`を依存関係として宣言しています。`sudo apt install ./sshyard_<version>_amd64.deb`のように依存関係を解決できるパッケージマネージャーでインストールし、ファイル名は実際にダウンロードしたものに置き換えてください
-- **Arch Linux：** 生成される`PKGBUILD`は`libsecret`と`gtk3`を宣言します。MyGoのDebianからArchへの対応付けではバージョン制約が外れるため、libsecretが0.19以降であることを確認してください
-- **アーカイブ / `install.sh`：** ユーザーごとに`~/.local`へインストールし、libsecret、GTK、Secret Serviceプロバイダーは自動でインストールしません。先に依存関係を用意し、スクリプトをrootで実行しないでください
+- **Debian / Ubuntu：** `.deb`はGTK 4.14以降（`libgtk-4-1 (>= 4.14)`、つまりUbuntu 24.04、Debian 13以降）と`libsecret-1-0 (>= 0.19)`を依存関係として宣言しています。`sudo apt install ./sshyard_<version>_amd64.deb`のように依存関係を解決できるパッケージマネージャーでインストールし、ファイル名は実際にダウンロードしたものに置き換えてください
+- **Arch Linux：** 生成される`PKGBUILD`は`libsecret`と`gtk4`を宣言します。MyGoのDebianからArchへの対応付けではバージョン制約が外れるため、libsecretが0.19以降、GTKが4.14以降であることを確認してください
+- **アーカイブ / `install.sh`：** ユーザーごとに`~/.local`へインストールし、libsecret、GTK 4.14、Secret Serviceプロバイダーは自動でインストールしません。先に依存関係を用意し、スクリプトをrootで実行しないでください
 
 システムパッケージが不足している場合や、テナントのポリシーでセッションD-Bus / Secret Serviceが無効になっている場合は、管理者による対応が必要になることがあります。コレクションのロック解除が必要なときは、デスクトップの既存のキーリングマネージャーを使ってください。SSHYardはネイティブUIを使うため、WebKitGTKは不要です。
 

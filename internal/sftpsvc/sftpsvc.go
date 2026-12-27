@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Licoy/sshyard/internal/scpfs"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
@@ -32,6 +33,16 @@ type Entry struct {
 	// known (not on Windows).
 	UID, GID uint32
 	IDs      bool
+	// Hidden is a local file Windows marks hidden; a name starting with a
+	// dot is hidden too (IsHidden).
+	Hidden bool
+}
+
+// IsHidden reports an entry the files panes hide while they do not show
+// hidden files: one whose name starts with a dot, but "..", or one
+// Windows marks hidden.
+func (e Entry) IsHidden() bool {
+	return e.Hidden || e.Name != ".." && strings.HasPrefix(e.Name, ".")
 }
 
 func sortEntries(es []Entry) {
@@ -52,6 +63,7 @@ func entry(fi fs.FileInfo) Entry {
 		e.UID, e.GID, e.IDs = st.UID, st.GID, true
 	} else {
 		e.UID, e.GID, e.IDs = localIDs(fi)
+		e.Hidden = localHidden(fi)
 	}
 	return e
 }
@@ -66,6 +78,8 @@ type Client struct {
 	// scp is set when the server has no SFTP and its shell and scp
 	// stand in (scpfs).
 	scp bool
+	// container keeps every operation on the same Docker filesystem.
+	container *scpfs.Container
 	// protocol is how the Client's channels reach the files.
 	protocol Protocol
 	// sudo is set when each channel runs the SFTP server through sudo.

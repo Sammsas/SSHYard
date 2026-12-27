@@ -5,8 +5,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Licoy/sshyard/internal/layout"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/internal/vt"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -537,7 +539,7 @@ func (v *termView) trackText(text string, t *vt.Terminal) {
 	v.updateAutocomplete(t)
 }
 
-func suggestKindBadge(k termSuggestKind, tok theme.Tokens) (string, ui.Color) {
+func suggestKindBadge(k termSuggestKind, tok theme.Tokens) (string, style.Color) {
 	switch k {
 	case suggestSnippet:
 		return "快捷", tok.Accent
@@ -547,95 +549,144 @@ func suggestKindBadge(k termSuggestKind, tok theme.Tokens) (string, ui.Color) {
 }
 
 // termAutocompleteView renders the floating suggestion list anchored to the
-// terminal cursor inside termwrap.
-func (a *App) termAutocompleteView(c *ui.Context, cn *conn, tv *termView, termBounds ui.Rect, focused bool, tok theme.Tokens) {
-	if !focused || !tv.acOpen() || tv.suggest.list.shows() {
-		return
+// terminal cursor in an overlay that never takes focus from the terminal.
+func (a *App) termAutocompleteView(cn *conn, term ui.Element, t *layout.Tab, n *layout.Node, tok theme.Tokens) {
+	tv := cn.tv
+	size := term.Size()
+	open := func() bool {
+		return t.Focus == n.ID && a.page == pageWorkspace && tv.acOpen() && !tv.suggest.list.shows()
 	}
-	tv.metrics(1)
-	caret := tv.caret()
-	nItems := len(tv.acItems)
-	vis := min(nItems, acMaxVisible)
-
-	const (
-		rowH   = float32(28)
-		footH  = float32(22)
-		padY   = float32(4)
-		popupW = float32(360)
-	)
-	popupH := float32(vis)*rowH + footH + 2*padY + 2
-	paneW, paneH := termBounds.W, termBounds.H
-	if paneW <= 0 {
-		paneW = 600
-	}
-	if paneH <= 0 {
-		paneH = 400
-	}
-	w := min(popupW, max(paneW-16, 220))
-	px := min(max(caret.X, 8), max(paneW-w-8, 8))
-	py := caret.Y + caret.H + 4
-	if py+popupH > paneH-8 && caret.Y-popupH-4 >= 4 {
-		py = caret.Y - popupH - 4
-	}
-
-	card := ui.Column(c.Key("term:ac")).Absolute().Left(px).Top(py).Width(w).
-		Padding(padY, 0).Radius(theme.RadiusControl).Clip().
-		Background(tok.Inset).Border(1, tok.Line)
-	theme.Shadow(tok.Lift).On(card)
-
-	tv.clampAcScroll()
-	end := min(tv.acScroll+vis, nItems)
-	clickedIdx := -1
-	card.Children(func() {
-		for idx := tv.acScroll; idx < end; idx++ {
-			i := idx
-			item := tv.acItems[i]
-			sel := tv.acTouched && i == tv.acIndex
-			badgeText, badgeCol := suggestKindBadge(item.Kind, tok)
-
-			row := ui.ButtonBase(c.Key("term:ac:item:"+strconv.Itoa(i))).
-				Label(item.Cmd).FillWidth().Height(rowH).
-				Padding(0, theme.Space(2.5)).Gap(theme.Space(2)).
-				AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
-			switch {
-			case sel:
-				row.Background(tok.Accent.Alpha(accentWash(tok)))
-			case row.Pressed():
-				row.Background(tok.Press)
-			case row.Hovered():
-				row.Background(tok.Hover)
+	show(open, func() {
+		ui.Overlay(func() {
+			const (
+				rowH   = float32(28)
+				footH  = float32(22)
+				padY   = float32(4)
+				popupW = float32(360)
+			)
+			type itemRow struct {
+				idx  int
+				item termSuggestion
 			}
-			row.Children(func() {
-				ui.Box(c).Padding(1, 5).Radius(theme.RadiusSmall).Shrink(0).
-					Background(badgeCol.Alpha(0.15)).Children(func() {
-					ui.Text(c, badgeText).FontSize(10).FontWeight(600).TextColor(badgeCol).SingleLine()
-				})
-				cmdCol := tok.Text
-				if sel {
-					cmdCol = tok.Accent
+			visible := computed(func() []itemRow {
+				tv.clampAcScroll()
+				nItems := len(tv.acItems)
+				vis := min(nItems, acMaxVisible)
+				end := min(tv.acScroll+vis, nItems)
+				out := make([]itemRow, 0, max(end-tv.acScroll, 0))
+				for i := tv.acScroll; i < end; i++ {
+					out = append(out, itemRow{idx: i, item: tv.acItems[i]})
 				}
-				ui.Text(c, item.Cmd).Font(a.termFamily()).FontSize(theme.Footnote).FontWeight(500).
-					TextColor(cmdCol).Grow(1).Shrink(1).SingleLine()
-				if item.Desc != "" {
-					ui.Text(c, item.Desc).FontSize(theme.Caption).TextColor(tok.TextMuted).
-						Shrink(0).MaxWidth(120).SingleLine()
-				}
+				return out
 			})
-			if row.Clicked() {
-				clickedIdx = i
-			}
-		}
-		ui.Box(c).Height(1).Shrink(0).FillWidth().Background(tok.Line)
-		ui.Row(c.Key("term:ac:foot")).FillWidth().Height(footH).Padding(0, theme.Space(2.5)).
-			AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "↑↓ 切换 · Enter 补全 · Esc 关闭").FontSize(10).TextColor(tok.TextMuted).SingleLine()
-			ui.Spacer(c)
-			ui.Text(c, strconv.Itoa(tv.acIndex+1)+"/"+strconv.Itoa(nItems)).FontSize(10).TextColor(tok.TextMuted).SingleLine()
+			card := ui.Column().Key("term:ac").KeepFocus().Style(
+				style.Position(style.Absolute),
+				style.Padding(padY, 0),
+				style.Radius(theme.RadiusControl),
+				style.Overflow(style.Clip),
+				style.Background(tok.Inset),
+				style.BorderWidth(1),
+				style.BorderColor(tok.Line),
+				tok.Lift.Attr(),
+				style.Dynamic(val(func() style.Attr {
+					size.Get()
+					tv.metrics(1)
+					caret := tv.caret()
+					tb := term.Bounds()
+					paneW, paneH := tb.W, tb.H
+					if paneW <= 0 {
+						paneW = 600
+					}
+					if paneH <= 0 {
+						paneH = 400
+					}
+					vis := min(len(tv.acItems), acMaxVisible)
+					popupH := float32(vis)*rowH + footH + 2*padY + 2
+					w := min(popupW, max(paneW-16, 220))
+					px := min(max(caret.X, 8), max(paneW-w-8, 8))
+					py := caret.Y + caret.H + 4
+					if py+popupH > paneH-8 && caret.Y-popupH-4 >= 4 {
+						py = caret.Y - popupH - 4
+					}
+					return style.Of(style.Left(tb.X+px), style.Top(tb.Y+py), style.Width(w))
+				})),
+			)
+			card.Children(func() {
+				rows(visible, func(_ int, r itemRow) {
+					i := r.idx
+					item := r.item
+					badgeText, badgeCol := suggestKindBadge(item.Kind, tok)
+					sel := func() bool { return tv.acTouched && i == tv.acIndex }
+					row := ui.ButtonBase().Key("term:ac:item:" + strconv.Itoa(i)).KeepFocus().
+						Label(item.Cmd).
+						OnClick(part(func() {
+							tv.acIndex = i
+							tv.acceptAutocomplete(i)
+							a.focusReq = cn.id
+							changes.Changed()
+						}))
+					over := hoverOf(row)
+					down := pressOf(row)
+					row.Style(
+						style.Width(style.Fill),
+						style.Height(rowH),
+						style.Padding(0, theme.Space(2.5)),
+						style.Gap(theme.Space(2)),
+						style.Align(style.Center),
+						style.Justify(style.Start),
+						style.Cursor(style.CursorPointer),
+						style.Dynamic(val(func() style.Attr {
+							switch {
+							case sel():
+								return style.Background(tok.Accent.Alpha(accentWash(tok)))
+							case down():
+								return style.Background(tok.Press)
+							case over():
+								return style.Background(tok.Hover)
+							}
+							return style.Of()
+						})),
+					)
+					row.Children(func() {
+						ui.Box().Style(style.Padding(1, 5), style.Radius(theme.RadiusSmall), style.NoShrink(true),
+							style.Background(badgeCol.Alpha(0.15))).Children(func() {
+							ui.Text(badgeText).Style(style.FontSize(10), style.FontWeight(600), style.TextColor(badgeCol), style.SingleLine(true))
+						})
+						ui.Text(item.Cmd).Style(
+							style.FontSize(theme.Footnote),
+							style.FontWeight(500),
+							style.Grow(1),
+							style.Shrink(1),
+							style.MinWidth(0),
+							style.SingleLine(true),
+							style.Dynamic(val(func() style.Attr {
+								col := tok.Text
+								if sel() {
+									col = tok.Accent
+								}
+								return style.Of(style.Font(a.termFamily()), style.TextColor(col))
+							})),
+						)
+						if item.Desc != "" {
+							ui.Text(item.Desc).Style(
+								style.FontSize(theme.Caption),
+								style.TextColor(tok.TextMuted),
+								style.NoShrink(true),
+								style.MaxWidth(120),
+								style.SingleLine(true),
+							)
+						}
+					})
+				})
+				ui.Box().Style(style.Height(1), style.NoShrink(true), style.Width(style.Fill), style.Background(tok.Line))
+				ui.Row().Key("term:ac:foot").Style(style.Width(style.Fill), style.Height(footH), style.Padding(0, theme.Space(2.5)), style.Align(style.Center)).Children(func() {
+					ui.Text("↑↓ 切换 · Enter 补全 · Esc 关闭").Style(style.FontSize(10), style.TextColor(tok.TextMuted), style.SingleLine(true))
+					ui.Spacer()
+					ui.Text(val(func() string {
+						return strconv.Itoa(tv.acIndex+1) + "/" + strconv.Itoa(len(tv.acItems))
+					})).Style(style.FontSize(10), style.TextColor(tok.TextMuted), style.SingleLine(true))
+				})
+			})
 		})
 	})
-	if clickedIdx >= 0 {
-		tv.acIndex = clickedIdx
-		tv.acceptAutocomplete(clickedIdx)
-		a.focusReq = cn.id
-	}
 }

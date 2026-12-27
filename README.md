@@ -13,22 +13,32 @@ SSHYard is a native desktop SSH / SFTP client for macOS, Windows and Linux, brin
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/terminal-ai-assistant.webp" alt="Terminal and AI assistant" width="100%"><br>
-      Terminal and AI assistant
+      <img src="docs/screenshots/en/system-monitor.webp" alt="SSHYard with a terminal on the left and the system monitor pane on the right" width="100%"><br>
+      System monitor
     </td>
     <td width="50%" align="center">
-      <img src="docs/sftp-file-manager.webp" alt="SFTP file manager" width="100%"><br>
-      SFTP file manager
+      <img src="docs/screenshots/en/general-settings.webp" alt="SSHYard General settings in light mode with the language menu open" width="100%"><br>
+      Settings
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/system-monitor.webp" alt="System monitor" width="100%"><br>
-      System monitor
+      <img src="docs/screenshots/en/acp-agents.webp" alt="SSHYard AI assistant settings with the Configure ACP Agents dialog listing Claude Code, Codex and Grok" width="100%"><br>
+      ACP agents
     </td>
     <td width="50%" align="center">
-      <img src="docs/ai-assistant-settings.webp" alt="AI assistant settings" width="100%"><br>
-      AI assistant settings
+      <img src="docs/screenshots/en/mcp-skill.webp" alt="SSHYard MCP / Skill settings with the open API, allowed hosts, MCP endpoint and skill" width="100%"><br>
+      MCP / Skill
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/en/split-workspace.webp" alt="SSHYard tab split into two SSH terminals, an SFTP file list and a local terminal" width="100%"><br>
+      Split panes
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/en/terminal-ai-assistant.webp" alt="SSHYard with terminals on the left, one running top, and the AI assistant on the right reporting the host's resource use" width="100%"><br>
+      Terminal and AI
     </td>
   </tr>
 </table>
@@ -38,16 +48,21 @@ SSHYard is a native desktop SSH / SFTP client for macOS, Windows and Linux, brin
 - **Terminal**
   - Tabs, split panes and terminal search, with tabs you can reorder and rename
   - True colour, wide characters, input methods and mouse support for tmux, vim and htop
-  - Ten built-in colour schemes plus `.itermcolors` import, keyword highlighting, line numbers and timestamps, and adjustable cursor, line height and character width
+  - Ten built-in colour schemes plus iTerm2 (`.itermcolors`) and Xshell (`.scs`) import, keyword highlighting, line numbers and timestamps, and adjustable cursor, line height and character width
   - Many output encodings, set per host; ⌘ / Ctrl-click to open links in the terminal, ⌥ / Alt-drag for block selection
-  - Command suggestions from the host's shell history as you type, accepted with → or End, and a list of the folder's files to complete paths from
-  - Telnet, serial ports and local terminals besides SSH (PowerShell, CMD, Git Bash and WSL on Windows)
+  - Command suggestions from the host's shell history as you type, with a customizable shortcut (→ or End by default) and a list of files for path completion
+  - Telnet, RDP remote desktop, Android devices over ADB, serial ports and local terminals besides SSH (PowerShell, CMD, Git Bash and WSL on Windows)
+  - Windows remote desktops (RDP) in a tab, pane or full screen, with adaptive resolution, text sharing, pasting local files after confirmation, TLS or Network Level Authentication, through a proxy or SSH jump hosts
+  - On Windows, RDP hosts can open in the system's Remote Desktop Connection instead, with the saved password and through the same proxy or jump hosts
+  - Open a local terminal in a folder with `sshyard --path <folder>`, or choose SSHYard in Finder's Open With for a folder; running it again while the app is open uses the existing window
   - Shared connections across panes on the same host, with automatic reconnection that acts at once on a network change or wake from sleep and returns the shell to its folder
+  - Optional anti-idle input: after a set time without typing, an SSH or Telnet terminal sends an Enter (or your own keys) at an empty prompt, so a shell's `TMOUT` or a bastion's idle timeout does not close it; set globally or per host
 
 - **Workspace**
-  - System monitor, process usage, host details, Docker, tmux, snippets, command history, broadcast commands and session logs are draggable panes that dock beside any pane or in another tab
+  - System monitor, process usage, host details, Docker, tmux, system services, snippets, command history, broadcast commands and session logs are draggable panes that dock beside any pane or in another tab
   - tmux session manager that returns to your session after a reconnect
   - Docker container and image details with resource usage, plus starting and stopping containers
+  - systemd services with their status and logs, plus starting, stopping, restarting and enabling them at boot
   - Broadcast commands with synchronised typing, and session logs recorded as text or raw output
   - Command palette and customisable shortcuts, with optional memory of window and split layouts
 
@@ -60,7 +75,7 @@ SSHYard is a native desktop SSH / SFTP client for macOS, Windows and Linux, brin
   - Transfer queue with pause, resume and retry, keeping the computer awake while files transfer
 
 - **AI assistant**
-  - Run commands and edit files through a dedicated assistant for each host, over SSH, Telnet, serial or a local terminal, with conversations saved per host
+  - Run commands and edit files through a dedicated assistant for each host, over SSH, Telnet, ADB, serial or a local terminal, with conversations saved per host
   - Connect AI providers, or use ACP agents detected on this computer (Claude Code, Codex, Grok, Gemini CLI and more), several at once, each with the models and thinking levels it offers; their work stays on the remote host
   - Paste images and files as attachments
   - Choose Ask, Review or Full access mode, with a configurable review model, tool-call limit per turn and request timeout
@@ -71,7 +86,7 @@ SSHYard is a native desktop SSH / SFTP client for macOS, Windows and Linux, brin
   - One-click Skill setup for Claude Code and Codex; agent access is off by default
 
 - **Hosts and credentials**
-  - Import from SSH config, migrate from ten clients such as Xshell, MobaXterm and PuTTY, or paste a list of hosts as text; or connect quickly with `user@host:port`
+  - Import from SSH config, migrate from twelve clients such as Xshell, MobaXterm and PuTTY, or paste a list of hosts as text; or connect quickly with `user@host:port`
   - Passwords, OpenSSH / PEM / PuTTY keys, OpenSSH certificates, SSH agent and password-less login support
   - Nested groups you can rearrange by dragging, with multi-select and latency tests
   - Provider, renewal schedule and notes for each host, with a reminder before renewal
@@ -79,11 +94,12 @@ SSHYard is a native desktop SSH / SFTP client for macOS, Windows and Linux, brin
 
 - **Backup and restore**
   - Password-encrypted backups of hosts, credentials, snippets and settings, with restore on another device
-  - Save locally or to WebDAV, S3-compatible storage and private GitHub Gists
+  - Save locally or to WebDAV, S3-compatible storage, private GitHub Gists or a sync folder such as iCloud Drive, OneDrive or Dropbox
   - Manual or scheduled backups, with configurable retention
 
 - **Networking**
   - Multi-hop jump hosts and HTTP / SOCKS5 proxies, which AI providers and update checks can use too
+  - Saved OTP secrets that fill in one-time codes at SSH login, for jump hosts, automatic forwards and MCP too
   - Local, remote and dynamic port forwarding
 
 - **Everyday use**
@@ -96,9 +112,9 @@ SSHYard is a native desktop SSH / SFTP client for macOS, Windows and Linux, brin
 
 Run SSHYard as your normal desktop user, without root or `sudo`. Saving and unlocking credentials requires libsecret 0.19 or newer (`libsecret-1.so.0`), your user's session D-Bus, and an available, unlocked [Secret Service](https://specifications.freedesktop.org/secret-service/latest/) provider, such as GNOME Keyring or another compatible provider configured for your desktop. Installing libsecret alone does not provide a running Secret Service. The system service stores SSHYard's master key; credentials remain encrypted locally in `secrets.enc`.
 
-- **Debian / Ubuntu:** the `.deb` declares `libsecret-1-0 (>= 0.19)` alongside GTK; install through a dependency-resolving package manager, for example `sudo apt install ./sshyard_<version>_amd64.deb`, using the actual downloaded filename
-- **Arch Linux:** the generated `PKGBUILD` declares `libsecret` and `gtk3`; MyGo's Debian-to-Arch mapping drops version constraints, so ensure libsecret is at least 0.19
-- **Archive / `install.sh`:** installation is per-user under `~/.local` and does not automatically install libsecret, GTK or a Secret Service provider; arrange these dependencies first, and do not run the script as root
+- **Debian / Ubuntu:** the `.deb` declares `libsecret-1-0 (>= 0.19)` alongside GTK 4.14 or newer (`libgtk-4-1 (>= 4.14)`, so Ubuntu 24.04, Debian 13 or later); install through a dependency-resolving package manager, for example `sudo apt install ./sshyard_<version>_amd64.deb`, using the actual downloaded filename
+- **Arch Linux:** the generated `PKGBUILD` declares `libsecret` and `gtk4`; MyGo's Debian-to-Arch mapping drops version constraints, so ensure libsecret is at least 0.19 and GTK at least 4.14
+- **Archive / `install.sh`:** installation is per-user under `~/.local` and does not automatically install libsecret, GTK 4.14 or a Secret Service provider; arrange these dependencies first, and do not run the script as root
 
 Missing system packages or a tenant policy disabling session D-Bus / Secret Service may require an administrator to resolve. Use your desktop's existing keyring manager to unlock its collection when needed. SSHYard uses native UI and does not require WebKitGTK.
 

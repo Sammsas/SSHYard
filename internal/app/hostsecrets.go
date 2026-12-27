@@ -9,6 +9,7 @@ import (
 	"github.com/Licoy/sshyard/internal/session"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/locales"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -17,32 +18,71 @@ func (a *App) hostAuthChoices(m locales.Messages) []authChoice {
 	return append([]authChoice{{m.CredKindPassword(), assets.AuthPassword, ""}, {m.CredKindKey(), assets.AuthKey, ""}, {m.AuthNone(), assets.AuthNone, ""}}, a.authChoices(m)...)
 }
 
-func (a *App) hostSecretFields(c *ui.Context, m locales.Messages, tok theme.Tokens, f *hostForm) {
+func (a *App) hostSecretFields(m locales.Messages, tok theme.Tokens, f *hostForm) {
 	s := &f.secret
-	switch f.auth {
-	case m.CredKindPassword():
-		ui.Field(c, m.FieldPassword(), func() {
-			ph := ""
-			if f.orig.Auth == assets.AuthPassword {
-				ph = m.PasswordUnchanged()
-			}
-			formTextInput(c.Key("hf:password"), &s.password).Password().Placeholder(ph)
-		})
-	case m.CredKindKey():
-		ui.Field(c, m.FieldPrivateKey(), func() { a.keyPicker(c, m, tok, s) })
-		ui.Field(c, m.FieldCertificate(), func() { a.certPicker(c, m, tok, s) })
-		if s.encrypted() || s.genKey != nil {
-			ui.Field(c, m.FieldPassphrase(), func() { formTextInput(c.Key("hf:pass"), &s.passphrase).Password().Placeholder(m.PasswordUnchanged()) })
-			ui.Field(c, "", func() { formCheckbox(c.Key("hf:ask"), &s.askPass, m.AskPassphraseEachTime()) })
+	anew(func() int {
+		switch f.auth {
+		case m.CredKindPassword():
+			return 1
+		case m.CredKindKey():
+			return 2
 		}
-	}
-	if s.err != "" {
-		ui.Text(c, s.err).FontSize(theme.Footnote).TextColor(tok.Danger)
-	}
+		return 0
+	}, func(v int) {
+		switch v {
+		case 1: // m.CredKindPassword()
+			sideField(m.FieldPassword(), func() {
+				ph := func() string {
+					ph := ""
+					if f.orig.Auth == assets.AuthPassword {
+						ph = m.PasswordUnchanged()
+					}
+					return ph
+				}
+				formTextInput(&s.password).Password(true).Placeholder(val(ph))
+			})
+		case 2: // m.CredKindKey()
+			sideField(m.FieldPrivateKey(), func() {
+				a.keyPicker(m, tok, s)
+			})
+			sideField(m.FieldCertificate(), func() {
+				a.certPicker(m, tok, s)
+			})
+			show(func() bool { return s.encrypted() || s.genKey != nil }, func() {
+				sideField(m.FieldPassphrase(), func() {
+					formTextInput(&s.passphrase).Password(true).Placeholder(m.PasswordUnchanged())
+				})
+				sideField("", func() {
+					formCheckbox(&s.askPass, m.AskPassphraseEachTime())
+				})
+			})
+			sideField("", func() {
+				formCheckbox(&f.keyPassword, m.KeyAlsoPassword())
+			})
+			show(func() bool { return f.keyPassword }, func() {
+				sideField(m.FieldPassword(), func() {
+					ph := func() string {
+						ph := ""
+						if f.keyPasswordSaved {
+							ph = m.PasswordUnchanged()
+						}
+						return ph
+					}
+					formTextInput(&s.password).Password(true).Placeholder(val(ph))
+				})
+				sideField("", func() {
+					ui.Text(m.KeyAlsoPasswordHint()).Style(style.FontSize(theme.Caption), style.TextColor(tok.TextMuted))
+				})
+			})
+		}
+	})
+	show(func() bool { return s.err != "" }, func() {
+		ui.Text(val(func() string { return s.err })).Style(style.FontSize(theme.Footnote), style.TextColor(tok.Danger))
+	})
 }
 
 func hostFormNeedsSecrets(f *hostForm, h assets.Host) bool {
-	return startupChanges(f, h) != nil || hostAuthNeedsSecrets(f, h)
+	return startupChanges(f, h) != nil || preConnectChanges(f, h) != nil || hostAuthNeedsSecrets(f, h)
 }
 
 // hostAuthNeedsSecrets reports whether saving h changes or copies the
@@ -58,7 +98,8 @@ func hostAuthNeedsSecrets(f *hostForm, h assets.Host) bool {
 	case assets.AuthPassword:
 		return f.secret.password != ""
 	case assets.AuthKey:
-		return f.secret.loaded() || f.secret.passphrase != "" || f.secret.askPass != f.orig.AskPassphrase
+		return f.secret.loaded() || f.secret.passphrase != "" || f.secret.askPass != f.orig.AskPassphrase ||
+			f.keyPassword != f.keyPasswordSaved || f.keyPassword && f.secret.password != ""
 	}
 	return false
 }
@@ -158,6 +199,21 @@ func (a *App) hostSecretChanges(m locales.Messages, f *hostForm, h assets.Host) 
 			}
 			values[keychain.Passphrase] = pass
 		}
+		// The password sent after the key, for a server that wants both.
+		if f.keyPassword {
+			switch {
+			case s.password != "":
+				values[keychain.Password] = []byte(s.password)
+			case f.orig.Auth != assets.AuthKey || !f.keyPasswordSaved:
+				return fail(m.CredPasswordRequired())
+			case src == h.ID:
+				keep[keychain.Password] = true
+			default:
+				if values[keychain.Password], err = a.kc.Get(keychain.Host(src, keychain.Password)); err != nil {
+					return h, nil, err
+				}
+			}
+		}
 	}
 	var changes []keychain.Change
 	for _, kind := range keychain.Kinds {
@@ -178,7 +234,8 @@ func (a *App) saveHostForm(m locales.Messages, f *hostForm, h assets.Host) (asse
 	if err != nil {
 		return assets.Host{}, err
 	}
-	return a.saveHostSecrets(h, f.isNew, append(changes, startupChanges(f, h)...))
+	changes = append(changes, startupChanges(f, h)...)
+	return a.saveHostSecrets(h, f.isNew, append(changes, preConnectChanges(f, h)...))
 }
 
 // saveHostSecrets compensates secret changes if metadata cannot be saved.
@@ -206,7 +263,7 @@ func (a *App) saveHostSecrets(h assets.Host, fresh bool, changes []keychain.Chan
 }
 
 func (a *App) deleteHostSecrets(id string) error {
-	if h, ok := a.store.Get(id); !ok || (h.Auth != assets.AuthPassword && h.Auth != assets.AuthKey && !h.Startup) {
+	if h, ok := a.store.Get(id); !ok || (h.Auth != assets.AuthPassword && h.Auth != assets.AuthKey && !h.Startup && !h.PreConnect) {
 		return a.store.Delete(id)
 	}
 	tx := &secretTx{kc: a.kc}
@@ -255,6 +312,12 @@ func (a *App) hostCredentials(h assets.Host, typed func(string) string) (session
 	if err != nil {
 		return out, err
 	}
+	// A password, when kept, follows the key: some servers want both.
+	if value, perr := read(keychain.Password); perr == nil {
+		out.Password = string(value)
+	} else if !errors.Is(perr, keychain.ErrNotFound) {
+		return out, perr
+	}
 	if h.AskPassphrase {
 		if typed == nil {
 			return out, errMCPNeedsInput
@@ -274,12 +337,17 @@ func (a *App) hostCredentials(h assets.Host, typed func(string) string) (session
 	return out, err
 }
 
-func hostSecretDeletes(id string) []keychain.Change {
+func hostAuthDeletes(id string) []keychain.Change {
 	var changes []keychain.Change
 	for _, kind := range keychain.Kinds {
 		changes = append(changes, keychain.Change{Key: keychain.Host(id, kind), Delete: true})
 	}
-	return append(changes, keychain.Change{Key: keychain.HostStartup(id), Delete: true})
+	return changes
+}
+
+func hostSecretDeletes(id string) []keychain.Change {
+	return append(hostAuthDeletes(id), keychain.Change{Key: keychain.HostStartup(id), Delete: true},
+		keychain.Change{Key: keychain.HostPreConnect(id), Delete: true})
 }
 
 func (a *App) forgetHostSecrets(id string) {

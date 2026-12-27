@@ -81,7 +81,7 @@ func TestHostStartupTyped(t *testing.T) {
 	waitFor(t, tt, "the warning", func() bool { return tt.HasText(m.StartupReadFailed("box")) })
 	waitFor(t, tt, "connected", func() bool { return bad.s.Status().State == session.Connected })
 	time.Sleep(dirQuietForTest)
-	tt.Frame()
+	frame(tt)
 	if strings.Contains(bad.s.Term.ScreenText(), "you said: bad") {
 		t.Errorf("typed invalid commands: %q", bad.s.Term.ScreenText())
 	}
@@ -217,5 +217,9 @@ func TestHostStartupNeedsUnlock(t *testing.T) {
 	h.Startup = true
 	if !a.connectionNeedsSecrets(h) {
 		t.Fatal("startup commands connected locked")
+	}
+	h.Startup, h.PreConnect = false, true
+	if !a.connectionNeedsSecrets(h) {
+		t.Fatal("a pre-connect command connected locked")
 	}
 }

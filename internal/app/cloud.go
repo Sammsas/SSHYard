@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,20 +20,25 @@ import (
 
 	"github.com/Licoy/sshyard/internal/assets"
 	"github.com/Licoy/sshyard/internal/backup"
+	"github.com/Licoy/sshyard/internal/backup/folder"
 	"github.com/Licoy/sshyard/internal/backup/gist"
 	"github.com/Licoy/sshyard/internal/backup/s3"
 	"github.com/Licoy/sshyard/internal/backup/webdav"
+	"github.com/Licoy/sshyard/internal/ghcli"
 	"github.com/Licoy/sshyard/internal/icons"
 	"github.com/Licoy/sshyard/internal/keychain"
 	"github.com/Licoy/sshyard/internal/settings"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/internal/vault"
 	"github.com/Licoy/sshyard/locales"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // Cloud backup: the places this device backs up to (settings.BackupTarget),
-// a folder on a WebDAV server, an S3 bucket or a GitHub gist. A backup goes
+// a folder on a WebDAV server, an S3 bucket, a GitHub gist or a folder of
+// this computer that a sync client such as iCloud Drive carries to the
+// user's other devices. A backup goes
 // there as a backup file does to disk, sealed here first with the key
 // derived from the place's backup password, kept in the encrypted local
 // store, so that neither a backup by hand nor the automatic ones, when
@@ -143,6 +149,9 @@ func (a *App) saveCloud() {
 // remote is the place t, reached with secret through its proxy. bound is
 // given, off the UI thread, the gist a Gist place finds or makes.
 func (a *App) remote(t settings.BackupTarget, secret string, bound func(id string)) (backup.Remote, error) {
+	if t.Kind == settings.BackupFolder {
+		return &folder.Folder{Dir: t.Dir}, nil
+	}
 	dial := a.p.Dial
 	if t.ProxyID != "" {
 		px, ok := a.store.Proxy(t.ProxyID)
@@ -377,7 +386,89 @@ func (a *App) DeleteBackupTarget(id string) error {
 }
 
 // targetKinds are the kinds of place, in the editor's order.
-var targetKinds = []string{settings.BackupWebDAV, settings.BackupS3, settings.BackupGist}
+var targetKinds = []string{settings.BackupWebDAV, settings.BackupS3, settings.BackupGist, settings.BackupFolder}
+
+// knownPlaces are the sync clients' folders on this computer, looked for
+// once or again when fresh.
+func (a *App) knownPlaces(fresh bool) []folder.Place {
+	if fresh || !a.placesOK {
+		a.places, a.placesOK = folder.Known(runtime.GOOS, a.localHome(), os.Getenv), true
+	}
+	return a.places
+}
+
+// targetOption is a choice of the editor's type select: a kind of place
+// and, for a folder, the sync client's folder it starts in.
+type targetOption struct {
+	label, kind string
+	place       folder.Place
+}
+
+// targetOptions are the type select's choices: the sync clients' folders
+// found, any other folder, then the kinds reached over the network.
+func targetOptions(m locales.Messages, places []folder.Place) []targetOption {
+	var out []targetOption
+	seen := map[string]bool{}
+	for _, p := range places {
+		label := p.Name
+		if seen[label] {
+			label += " (" + filepath.Base(p.Path) + ")"
+		}
+		seen[p.Name] = true
+		out = append(out, targetOption{label, settings.BackupFolder, p})
+	}
+	other := m.BackupKindFolder()
+	if len(places) > 0 {
+		other = m.BackupKindOtherFolder()
+	}
+	return append(out,
+		targetOption{label: other, kind: settings.BackupFolder},
+		targetOption{label: "WebDAV", kind: settings.BackupWebDAV},
+		targetOption{label: "S3", kind: settings.BackupS3},
+		targetOption{label: "GitHub Gist", kind: settings.BackupGist})
+}
+
+// optionOf is the option that shows f's kind and, for a folder, the sync
+// client's folder its path is in: the one chosen while it still does.
+func optionOf(opts []targetOption, f *targetForm) targetOption {
+	kind := targetKinds[f.kind]
+	if i := slices.IndexFunc(opts, func(o targetOption) bool { return o.label == f.choice }); i >= 0 && opts[i].kind == kind {
+		return opts[i]
+	}
+	var places []folder.Place
+	for _, o := range opts {
+		if o.place.Path != "" {
+			places = append(places, o.place)
+		}
+	}
+	p, inPlace := folder.PlaceOf(places, f.path)
+	for _, o := range opts {
+		if o.kind == kind && (kind != settings.BackupFolder || o.place.Path == p.Path || !inPlace && o.place.Path == "") {
+			return o
+		}
+	}
+	return opts[0]
+}
+
+// chooseOption makes o f's kind; a sync client's folder starts the path
+// in it, unless the path already is.
+func chooseOption(f *targetForm, o targetOption) {
+	f.choice, f.kind = o.label, slices.Index(targetKinds, o.kind)
+	if o.place.Path != "" {
+		if _, ok := folder.PlaceOf([]folder.Place{o.place}, f.path); !ok {
+			f.path = filepath.Join(o.place.Path, "SSHYard")
+		}
+	}
+}
+
+// defaultFolder is where a new folder place keeps its backups: an SSHYard
+// folder in the first sync client's folder found, iCloud Drive first.
+func defaultFolder(places []folder.Place) string {
+	if len(places) == 0 {
+		return ""
+	}
+	return filepath.Join(places[0].Path, "SSHYard")
+}
 
 // targetForm is the backup location editor's fields. The place's secret
 // and own backup password live here only while the sheet is open: saving
@@ -388,11 +479,15 @@ type targetForm struct {
 	// orig is the place edited; a new one has its ID already
 	orig settings.BackupTarget
 	name string
-	// kind is the index in targetKinds
+	// kind is the index in targetKinds, choice the type select's option
 	kind                                   int
+	choice                                 string
 	url, dir, user, bucket, region, gistID string
-	pathStyle                              bool
-	secret                                 string
+	// path is a folder place's full path, apart from dir so that another
+	// kind's folder is not taken for it
+	path      string
+	pathStyle bool
+	secret    string
 	// proxy is the proxy select's ID, "" none
 	proxy string
 	keep  float64
@@ -407,14 +502,15 @@ type targetForm struct {
 	auto  bool
 	every int
 	// busy is set while the password is derived, testing while the
-	// connection is tested; tested says it was reached
-	busy, testing bool
-	tested        string
-	err           string
+	// connection is tested, reading while GitHub CLI is asked for a
+	// gist's token; tested says it was reached, or the token read
+	busy, testing, reading bool
+	tested                 string
+	err                    string
 }
 
 func (a *App) openTargetForm(t *settings.BackupTarget) {
-	f := &targetForm{isNew: t == nil, orig: settings.BackupTarget{ID: assets.NewID(), Kind: settings.BackupWebDAV}, keep: settings.BackupKeepDefault, secrets: true, every: 1, source: pwCustom}
+	f := &targetForm{isNew: t == nil, orig: settings.BackupTarget{ID: assets.NewID(), Kind: settings.BackupFolder}, keep: settings.BackupKeepDefault, secrets: true, every: 1, source: pwCustom}
 	if a.settings.DefaultBackupPassword {
 		f.source = pwDefault
 	}
@@ -429,6 +525,12 @@ func (a *App) openTargetForm(t *settings.BackupTarget) {
 		f.proxy = t.ProxyID
 	}
 	f.kind = max(slices.Index(targetKinds, f.orig.Kind), 0)
+	if t != nil && t.Kind == settings.BackupFolder {
+		f.path, f.dir = t.Dir, ""
+		a.knownPlaces(true)
+	} else {
+		f.path = defaultFolder(a.knownPlaces(true))
+	}
 	if i := slices.Index(settings.BackupAutoHours, f.orig.AutoHours); i >= 0 {
 		f.every = i
 	}
@@ -477,6 +579,12 @@ func (a *App) targetDraft(m locales.Messages, f *targetForm) (settings.BackupTar
 		t.GistID = ""
 	case settings.BackupGist:
 		t.URL, t.Dir, t.User, t.Bucket, t.Region, t.PathStyle = "", "", "", "", "", false
+	case settings.BackupFolder:
+		t.URL, t.User, t.Bucket, t.Region, t.GistID, t.PathStyle, t.ProxyID = "", "", "", "", "", false, ""
+		t.Dir = strings.TrimSpace(f.path)
+		if filepath.IsAbs(t.Dir) {
+			t.Dir = filepath.Clean(t.Dir)
+		}
 	}
 	needSecret := f.secret == "" && !f.keepsSecret()
 	switch {
@@ -494,6 +602,10 @@ func (a *App) targetDraft(m locales.Messages, f *targetForm) (settings.BackupTar
 		return t, m.RequiredField(m.S3SecretKey())
 	case t.Kind == settings.BackupGist && needSecret:
 		return t, m.RequiredField(m.GistToken())
+	case t.Kind == settings.BackupFolder && t.Dir == "":
+		return t, m.RequiredField(m.SyncFolderPath())
+	case t.Kind == settings.BackupFolder && !filepath.IsAbs(t.Dir):
+		return t, m.ErrTargetFolder()
 	}
 	return t, ""
 }
@@ -661,7 +773,7 @@ func (a *App) TestTarget(m locales.Messages) bool {
 		return false
 	}
 	secret := f.secret
-	if secret == "" && f.keepsSecret() {
+	if secret == "" && f.keepsSecret() && t.Kind != settings.BackupFolder {
 		if !a.unlocked() {
 			draft := a.target
 			a.withSecrets(func() {
@@ -776,13 +888,18 @@ func targetIcon(kind string) *icons.Icon {
 		return icons.BackupS3
 	case settings.BackupGist:
 		return icons.BackupGist
+	case settings.BackupFolder:
+		return icons.BackupFolder
 	}
 	return icons.BackupWebDAV
 }
 
-// targetKindText names a kind of place; the names are not translated.
-func targetKindText(kind string) string {
+// targetKindText names a kind of place; the names are not translated,
+// but for a folder's.
+func targetKindText(m locales.Messages, kind string) string {
 	switch kind {
+	case settings.BackupFolder:
+		return m.BackupKindFolder()
 	case settings.BackupS3:
 		return "S3"
 	case settings.BackupGist:
@@ -805,8 +922,13 @@ func autoText(m locales.Messages, hours int) string {
 // targetNote is a place's row note: its kind, where it is, how its last
 // backup went and how often it backs up by itself.
 func (a *App) targetNote(m locales.Messages, t settings.BackupTarget) string {
-	parts := []string{targetKindText(t.Kind)}
+	parts := []string{targetKindText(m, t.Kind)}
 	switch t.Kind {
+	case settings.BackupFolder:
+		if p, ok := folder.PlaceOf(a.knownPlaces(false), t.Dir); ok {
+			parts[0] = m.BackupKindFolderVia(p.Name)
+		}
+		parts = append(parts, a.pv(filepath.Base(t.Dir)))
 	case settings.BackupWebDAV:
 		if u, err := url.Parse(t.URL); err == nil && u.Host != "" {
 			parts = append(parts, a.pv(u.Host))
@@ -835,297 +957,507 @@ func (a *App) targetNote(m locales.Messages, t settings.BackupTarget) string {
 }
 
 // cloudSection is the backup page's places to back up to.
-func (a *App) cloudSection(c *ui.Context, m locales.Messages, tok theme.Tokens) {
-	a.settingsSection(c, tok, icons.Cloud, m.CloudBackupSection(), func(g *settingsGroup) {
-		ts := a.settings.BackupTargets
-		if len(ts) == 0 {
+func (a *App) cloudSection(m locales.Messages, tok theme.Tokens) {
+	a.settingsSection(tok, icons.Cloud, m.CloudBackupSection(), func(g *settingsGroup) {
+		ts := func() []settings.BackupTarget { return a.settings.BackupTargets }
+		show(func() bool { return len(ts()) == 0 }, func() {
 			g.row(m.NoBackupTargets(), m.NoBackupTargetsNote(), func() {})
-		}
-		for _, t := range ts {
-			busy := false
-			if st := a.cloudNow().Targets[t.ID]; st != nil {
-				busy = st.busy
+		})
+		rows(ts, func(_ int, t settings.BackupTarget) {
+			busy := func() bool {
+				busy := false
+				if st := a.cloudNow().Targets[t.ID]; st != nil {
+					busy = st.busy
+				}
+				return busy
 			}
-			g.row(t.Name, a.targetNote(m, t), func() {
-				if (IconButton{Icon: icons.CloudUpload, Label: m.BackupNow(), Disabled: busy}).Clicked(c, "bt:up:"+t.ID) {
+			g.liveRow(t.Name, func() string { return a.targetNote(m, t) }, func() {
+				liveIconButton(func() IconButton { return IconButton{Icon: icons.CloudUpload, Label: m.BackupNow(), Disabled: busy()} }, func() {
 					a.BackupNow(t.ID)
-				}
-				if iconButton(c, "bt:down:"+t.ID, icons.CloudDownload, m.RestoreFromTarget()) {
+				})
+				iconButton(icons.CloudDownload, m.RestoreFromTarget(), func() {
 					a.OpenRemoteList(t.ID)
-				}
-				if iconButton(c, "bt:edit:"+t.ID, icons.Edit, m.Edit()) {
+				})
+				iconButton(icons.Edit, m.Edit(), func() {
 					a.openTargetForm(&t)
-				}
-				if (IconButton{Icon: icons.Delete, Label: m.DeleteBackupTarget(), Danger: true, Disabled: busy}).Clicked(c, "bt:del:"+t.ID) {
+				})
+				liveIconButton(func() IconButton {
+					return IconButton{Icon: icons.Delete, Label: m.DeleteBackupTarget(), Danger: true, Disabled: busy()}
+				}, func() {
 					a.runSecretAction(func() error { return a.DeleteBackupTarget(t.ID) }, func(err error) { a.toastError(a.inUseText(m, err)) })
-				}
-			}, func() { softTile(c, targetIcon(t.Kind), tok.Tint(t.ID), 28) })
-		}
+				})
+			}, func() {
+				softTile(targetIcon(t.Kind), tok.Tint(t.ID), 28)
+			})
+		})
 		g.row("", "", func() {
-			if pill(c, m.AddBackupTarget(), false, false, false) {
+			pill(m.AddBackupTarget(), false, false, false, func() {
 				a.openTargetForm(nil)
-			}
+			})
 		})
 	})
-	ui.Text(c, m.CloudBackupNote()).FontSize(theme.Footnote).TextColor(tok.TextMuted).Padding(0, 4)
+	ui.Text(m.CloudBackupNote()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted), style.Padding(0, 4))
 }
 
 // switchRow is a switch with its label and a muted note before it, as in
 // the backup sheets.
-func switchRow(c *ui.Context, tok theme.Tokens, key, label, note string, on *bool, disabled bool) {
-	ui.Row(c).Gap(16).AlignItems(ui.Center).FillWidth().Children(func() {
-		ui.Column(c).Grow(1).Shrink(1).Gap(2).Children(func() {
-			ui.Text(c, label).FontSize(theme.Body).FontWeight(500)
+func switchRow(tok theme.Tokens, key, label, note string, on *bool, disabled bool) {
+	ui.Row().Style(style.Gap(16), style.Align(style.Center), style.Width(style.Fill)).Children(func() {
+		ui.Column().Style(style.Grow(1), style.Shrink(1), style.Gap(2)).Children(func() {
+			ui.Text(label).Style(style.FontSize(theme.Body), style.FontWeight(500))
 			if note != "" {
-				ui.Text(c, note).FontSize(theme.Caption).TextColor(tok.TextMuted)
+				ui.Text(note).Style(style.FontSize(theme.Caption), style.TextColor(tok.TextMuted))
 			}
 		})
-		formDisabled(formSwitch(c.Key(key), on).Label(label), disabled)
+		formDisabled(formSwitch(on).Label(label), disabled)
 	})
 }
 
 // notice is a rounded banner tinted col with icon ic, for what to know
 // before saving.
-func notice(c *ui.Context, key string, ic *icons.Icon, col ui.Color, text string) {
-	ui.Row(c.Key(key)).Padding(8, 10).Gap(8).Radius(theme.RadiusControl).Background(col.Alpha(0.12)).
-		Border(1, col.Alpha(0.35)).FillWidth().Children(func() {
-		ui.Icon(c, ic.SVG).Size(14, 14).Shrink(0).TextColor(col)
-		ui.Text(c, text).FontSize(theme.Footnote).Shrink(1)
+func notice(key string, ic *icons.Icon, col style.Color, text string) {
+	ui.Row().Key(key).Style(style.Padding(8, 10), style.Gap(8), style.Radius(theme.RadiusControl), style.Background(col.Alpha(0.12)), style.BorderWidth(1), style.BorderColor(col.Alpha(0.35)), style.Width(style.Fill)).Children(func() {
+		ui.Icon(ic.SVG).Style(style.Width(14), style.Height(14), style.NoShrink(true), style.TextColor(col))
+		ui.Text(text).Style(style.FontSize(theme.Footnote), style.Shrink(1))
 	})
 }
 
 // targetView is the backup location editor.
-func (a *App) targetView(c *ui.Context, m locales.Messages) {
-	f := a.target
-	if f == nil {
-		return
-	}
-	tok := currentTokens(c)
-	kind := targetKinds[f.kind]
-	sheet(stickyModal(c, &a.targetEditing, func() {
-		ui.Column(c).Gap(18).Width(480).Shrink(1).MinHeight(0).Children(func() {
-			title := m.EditBackupTarget()
-			if f.isNew {
-				title = m.NewBackupTarget()
-			}
-			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-				tile(c, targetIcon(kind), tok.Tint(f.orig.ID), 36)
-				ui.Column(c).Gap(1).Shrink(1).Children(func() {
-					sheetTitle(c, title)
-					if f.name != "" {
-						ui.Text(c, f.name).FontSize(theme.Footnote).TextColor(tok.TextMuted).SingleLine()
+func (a *App) targetView(m locales.Messages) {
+	anew(func() *targetForm { return a.target }, func(f *targetForm) {
+		if f == nil {
+			return
+		}
+		tok := currentTokens()
+		kind := func() string { return targetKinds[f.kind] }
+		stickyModal(&a.targetEditing, func(panel ui.Element) {
+			sheet(panel, tok)
+			ui.Column().Style(style.Gap(18), style.Width(480), style.Shrink(1), style.MinHeight(0)).Children(func() {
+				title := func() string {
+					title := m.EditBackupTarget()
+					if f.isNew {
+						title = m.NewBackupTarget()
 					}
-				})
-			})
-			sheetScroll(ui.Scroll(c.Key("bt:scroll")).Shrink(1).MinHeight(0)).Children(func() {
-				ui.Column(c).Gap(14).FillWidth().Children(func() {
-					a.targetFields(c, m, tok, f, kind)
-				})
-			})
-			if f.tested != "" {
-				ui.Text(c, f.tested).FontSize(theme.Footnote).TextColor(tok.Success)
-			}
-			if f.err != "" {
-				ui.Text(c, f.err).FontSize(theme.Footnote).TextColor(tok.Danger)
-			}
-			ui.Box(c).Height(1).FillWidth().Background(tok.Line)
-			ui.Row(c).Gap(8).Children(func() {
-				if !f.isNew && pill(c, m.Delete(), false, true, f.busy) {
-					id := f.orig.ID
-					a.runSecretAction(func() error {
-						if a.target != f {
-							return nil
+					return title
+				}
+				ui.Row().Style(style.Gap(12), style.Align(style.Center)).Children(func() {
+					{
+						type made struct {
+							a *icons.Icon
+							b style.Color
 						}
-						if err := a.DeleteBackupTarget(id); err != nil {
-							return err
+						anew(func() made { return made{targetIcon(kind()), tok.Tint(f.orig.ID)} }, func(v made) {
+							tile(v.a, v.b, 36)
+						})
+					}
+					ui.Column().Style(style.Gap(1), style.Shrink(1)).Children(func() {
+						anew(title, func(v string) {
+							sheetTitle(v)
+						})
+						show(func() bool { return f.name != "" }, func() {
+							ui.Text(val(func() string { return f.name })).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted), style.SingleLine(true))
+						})
+					})
+				})
+				sheetScroll(ui.ScrollView().Key("bt:scroll").Style(style.Shrink(1), style.MinHeight(0))).Children(func() {
+					ui.Column().Style(style.Gap(14), style.Width(style.Fill)).Children(func() {
+						anew(kind, func(v string) {
+							a.targetFields(m, tok, f, v)
+						})
+					})
+				})
+				show(func() bool { return f.tested != "" }, func() {
+					ui.Text(val(func() string { return f.tested })).Style(style.FontSize(theme.Footnote), style.TextColor(tok.Success))
+				})
+				show(func() bool { return f.err != "" }, func() {
+					ui.Text(val(func() string { return f.err })).Style(style.FontSize(theme.Footnote), style.TextColor(tok.Danger))
+				})
+				ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(tok.Line))
+				ui.Row().Style(style.Gap(8)).Children(func() {
+					show(func() bool { return !f.isNew }, func() {
+						pill(m.Delete(), false, true, func() bool { return f.busy }, func() {
+							id := f.orig.ID
+							a.runSecretAction(func() error {
+								if a.target != f {
+									return nil
+								}
+								if err := a.DeleteBackupTarget(id); err != nil {
+									return err
+								}
+								a.targetEditing = false
+								return nil
+							}, func(err error) { f.err = a.inUseText(m, err) })
+						})
+					})
+					test := func() string {
+						test := m.TestConnection()
+						if f.testing {
+							test = m.TestingConnection()
 						}
+						return test
+					}
+					pill(test, false, false, func() bool { return f.testing }, func() {
+						a.TestTarget(m)
+					})
+					ui.Spacer()
+					pill(m.Cancel(), false, false, false, func() {
 						a.targetEditing = false
-						return nil
-					}, func(err error) { f.err = a.inUseText(m, err) })
-				}
-				test := m.TestConnection()
-				if f.testing {
-					test = m.TestingConnection()
-				}
-				if pill(c, test, false, false, f.testing) {
-					a.TestTarget(m)
-				}
-				ui.Spacer(c)
-				if pill(c, m.Cancel(), false, false, false) {
-					a.targetEditing = false
-				}
-				if pill(c, m.Save(), true, false, f.busy) {
-					a.SaveTargetForm(m)
-				}
+					})
+					pill(m.Save(), true, false, func() bool { return f.busy }, func() {
+						a.SaveTargetForm(m)
+					})
+				})
 			})
 		})
-	}), tok)
-	if !a.targetEditing && a.target == f && !a.proxyKeeps(f) {
-		a.closeTargetForm()
-	}
+		when(func() bool { return !a.targetEditing && a.target == f && !a.proxyKeeps(f) }, func() {
+			a.closeTargetForm()
+		})
+	})
 }
 
 // targetFields are the editor's fields for kind, and what to know of them.
-func (a *App) targetFields(c *ui.Context, m locales.Messages, tok theme.Tokens, f *targetForm, kind string) {
-	unchanged := ""
-	if f.keepsSecret() {
-		unchanged = m.PasswordUnchanged()
-	}
-	ui.Form(c, func() {
-		ui.Field(c, m.FieldName(), func() {
-			in := formTextInput(c.Key("bt:name"), &f.name).Placeholder("NAS").AutoFocus()
-			a.targetHold.apply(c, f, in)
-		})
-		ui.Field(c, m.FieldType(), func() {
-			formSegmented(c.Key("bt:kind"), &f.kind, false, "WebDAV", "S3", "Gist").Label(m.FieldType())
-		})
-		switch kind {
-		case settings.BackupWebDAV:
-			ui.Field(c, m.FieldServerURL(), func() {
-				formTextInput(c.Key("bt:url"), &f.url).Placeholder("https://dav.example.com/remote.php/dav/files/me/")
-			})
-			ui.Field(c, m.WebdavFolder(), func() { formTextInput(c.Key("bt:dir"), &f.dir).Placeholder("SSHYard") })
-			ui.Field(c, m.FieldUser(), func() { formTextInput(c.Key("bt:user"), &f.user) })
-			ui.Field(c, m.FieldPassword(), func() { formTextInput(c.Key("bt:secret"), &f.secret).Password().Placeholder(unchanged) })
-		case settings.BackupS3:
-			ui.Field(c, m.S3Endpoint(), func() { formTextInput(c.Key("bt:url"), &f.url).Placeholder(m.S3EndpointPlaceholder()) })
-			ui.Field(c, m.S3Region(), func() { formTextInput(c.Key("bt:region"), &f.region).Placeholder("us-east-1") })
-			ui.Field(c, m.S3Bucket(), func() { formTextInput(c.Key("bt:bucket"), &f.bucket) })
-			ui.Field(c, m.S3Prefix(), func() { formTextInput(c.Key("bt:dir"), &f.dir).Placeholder("sshyard/") })
-			ui.Field(c, m.S3AccessKey(), func() { formTextInput(c.Key("bt:user"), &f.user) })
-			ui.Field(c, m.S3SecretKey(), func() { formTextInput(c.Key("bt:secret"), &f.secret).Password().Placeholder(unchanged) })
-		case settings.BackupGist:
-			ui.Field(c, m.GistToken(), func() { formTextInput(c.Key("bt:secret"), &f.secret).Password().Placeholder(unchanged) })
-			ui.Field(c, m.GistID(), func() { formTextInput(c.Key("bt:gist"), &f.gistID).Placeholder(m.GistIDPlaceholder()) })
+func (a *App) targetFields(m locales.Messages, tok theme.Tokens, f *targetForm, kind string) {
+	unchanged := func() string {
+		unchanged := ""
+		if f.keepsSecret() {
+			unchanged = m.PasswordUnchanged()
 		}
-		ui.Field(c, m.FieldProxy(), func() {
-			a.proxySelect(c.Key("bt:proxy"), m, &f.proxy, proxyPick{owner: f,
-				leave: func() { a.targetEditing = false },
-				back: func(id string) {
-					a.target, a.targetEditing = f, true
-					if id != "" {
-						f.proxy = id
-					}
-				}})
+		return unchanged
+	}
+	ui.Form(func() {
+		ui.Field(m.FieldName(), func() {
+			in := formTextInput(&f.name).Placeholder("NAS").AutoFocus()
+			a.targetHold.apply(f, in)
 		})
-		ui.Field(c, m.BackupKeep(), func() {
-			ui.NumberInput(c.Key("bt:keep"), &f.keep, 0, settings.BackupKeepMax, 1).Label(m.BackupKeep())
-		})
-	})
-	ui.Text(c, m.BackupKeepNote()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-	switch kind {
-	case settings.BackupS3:
-		switchRow(c, tok, "bt:pathstyle", m.S3PathStyle(), m.S3PathStyleNote(), &f.pathStyle, false)
-	case settings.BackupGist:
-		ui.Text(c, m.GistTokenNote()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-		notice(c, "bt:gistnote", icons.Info, tok.Accent, m.GistNotice())
-	}
-	if kind != settings.BackupGist && plainHTTP(f.url) {
-		notice(c, "bt:http", icons.Warning, tok.Warning, m.WarnPlainHTTP())
-	}
-	ui.Box(c).Height(1).FillWidth().Background(tok.Line)
-	choose := f.chooses(a)
-	typed := !choose || f.source == pwCustom
-	ph := ""
-	if f.ownKey() {
-		ph = m.PasswordUnchanged()
-	}
-	ui.Form(c, func() {
-		if choose {
-			passwordSource(c, m, "bt:source", &f.source)
-		}
-		if !typed {
-			return
-		}
-		ui.Field(c, m.BackupPassword(), func() {
-			formTextInput(c.Key("bt:pw"), &f.password).Password().Placeholder(ph).Disabled(f.busy)
-		})
-		ui.Field(c, m.ConfirmPassword(), func() {
-			formTextInput(c.Key("bt:confirm"), &f.confirm).Password().Placeholder(ph).Disabled(f.busy)
-		})
-	})
-	switch {
-	case typed:
-		ui.Text(c, m.BackupPasswordNote()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-	case !a.settings.DefaultBackupPassword:
-		notice(c, "bt:nodefault", icons.Warning, tok.Warning, m.ErrDefaultBackupKeyMissing())
-	default:
-		ui.Text(c, m.DefaultBackupPasswordUsed()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-	}
-	switchRow(c, tok, "bt:secrets", m.BackupIncludeSecrets(), m.BackupIncludeSecretsNote(), &f.secrets, f.busy)
-	ui.Box(c).Height(1).FillWidth().Background(tok.Line)
-	switchRow(c, tok, "bt:auto", m.AutoBackup(), m.AutoBackupNote(), &f.auto, f.busy)
-	if f.auto {
-		ui.Form(c, func() {
-			ui.Field(c, m.AutoBackupInterval(), func() {
-				formSegmented(c.Key("bt:every"), &f.every, false, m.BackupEvery6Hours(), m.BackupEveryDay(), m.BackupEveryWeek()).Label(m.AutoBackupInterval())
-			})
-		})
-	}
-}
-
-// remoteListView is the sheet of a place's backups.
-func (a *App) remoteListView(c *ui.Context, m locales.Messages) {
-	l := a.remotes
-	if l == nil {
-		return
-	}
-	tok := currentTokens(c)
-	sheet(stickyModal(c, &a.listingRemote, func() {
-		ui.Column(c).Gap(18).Width(480).Shrink(1).MinHeight(0).Children(func() {
-			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-				tile(c, targetIcon(l.target.Kind), tok.Tint(l.target.ID), 36)
-				ui.Column(c).Gap(1).Shrink(1).Children(func() {
-					sheetTitle(c, m.RestoreFromTarget())
-					ui.Text(c, l.target.Name).FontSize(theme.Footnote).TextColor(tok.TextMuted).SingleLine()
-				})
-			})
-			switch {
-			case l.loading:
-				ui.Text(c, m.RemoteBackupsLoading()).FontSize(theme.Body).TextColor(tok.TextMuted)
-			case len(l.objs) == 0 && l.err == nil:
-				ui.Text(c, m.RemoteBackupsEmpty()).FontSize(theme.Body).TextColor(tok.TextMuted)
-			case len(l.objs) > 0:
-				device := a.deviceID()
-				sheetScroll(ui.Scroll(c.Key("rl:scroll")).Shrink(1).MinHeight(0).MaxHeight(360)).Children(func() {
-					card(c, tok).FillWidth().Children(func() {
-						g := &settingsGroup{c: c, tok: tok}
-						for _, o := range l.objs {
-							date := o.Time.Local().Format("2006-01-02 15:04")
-							label := m.RemoteBackupOtherDevice(date, o.Device)
-							if o.Device == device {
-								label = m.RemoteBackupThisDevice(date)
-							}
-							note := ""
-							if o.Size > 0 {
-								note = humanSize(o.Size)
-							}
-							g.row(label, note, func() {
-								if l.fetching == o.Name {
-									ui.Text(c, m.RemoteBackupDownloading()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-									return
-								}
-								if (IconButton{Icon: icons.CloudDownload, Label: m.RestoreThisBackup(), Disabled: l.fetching != "", Size: Small}).Clicked(c, "rl:get:"+o.Name) {
-									a.fetchRemote(m, l, o.Name)
-								}
-							})
-						}
-					})
-				})
+		ui.Field(m.FieldType(), func() {
+			opts := func() []targetOption { return targetOptions(m, a.knownPlaces(false)) }
+			cur := func() targetOption { return optionOf(opts(), f) }
+			linked(&f.choice, func() string { return cur().label })
+			labels := func() []string {
+				labels := make([]string, len(opts()))
+				for i, o := range opts() {
+					labels[i] = o.label
+				}
+				return labels
 			}
-			if l.err != nil {
-				ui.Text(c, backupErrText(m, l.err)).FontSize(theme.Footnote).TextColor(tok.Danger)
-			}
-			ui.Box(c).Height(1).FillWidth().Background(tok.Line)
-			ui.Row(c).Gap(8).Children(func() {
-				ui.Spacer(c)
-				if pill(c, m.Close(), false, false, false) {
-					a.listingRemote = false
+			formSelect(&f.choice, labels()).Label(m.FieldType()).OnChange(func() {
+				if i := slices.Index(labels(), f.choice); i >= 0 {
+					chooseOption(f, opts()[i])
 				}
 			})
 		})
-	}), tok)
-	if !a.listingRemote && a.remotes == l {
-		a.remotes = nil
+		switch kind {
+		case settings.BackupWebDAV:
+			ui.Field(m.FieldServerURL(), func() {
+				formTextInput(&f.url).Placeholder("https://dav.example.com/remote.php/dav/files/me/")
+			})
+			ui.Field(m.WebdavFolder(), func() {
+				formTextInput(&f.dir).Placeholder("SSHYard")
+			})
+			ui.Field(m.FieldUser(), func() {
+				formTextInput(&f.user)
+			})
+			ui.Field(m.FieldPassword(), func() {
+				formTextInput(&f.secret).Password(true).Placeholder(val(unchanged))
+			})
+		case settings.BackupS3:
+			ui.Field(m.S3Endpoint(), func() {
+				formTextInput(&f.url).Placeholder(m.S3EndpointPlaceholder())
+			})
+			ui.Field(m.S3Region(), func() {
+				formTextInput(&f.region).Placeholder("us-east-1")
+			})
+			ui.Field(m.S3Bucket(), func() {
+				formTextInput(&f.bucket)
+			})
+			ui.Field(m.S3Prefix(), func() {
+				formTextInput(&f.dir).Placeholder("sshyard/")
+			})
+			ui.Field(m.S3AccessKey(), func() {
+				formTextInput(&f.user)
+			})
+			ui.Field(m.S3SecretKey(), func() {
+				formTextInput(&f.secret).Password(true).Placeholder(val(unchanged))
+			})
+		case settings.BackupGist:
+			ui.Field(m.GistToken(), func() {
+				ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Width(style.Fill)).Children(func() {
+					formTextInput(&f.secret).Password(true).Placeholder(val(unchanged)).Label(m.GistToken()).Style(style.Grow(1), style.Shrink(1))
+					liveIconButton(func() IconButton {
+						return IconButton{Icon: icons.GistTokenFromCLI, Label: m.ReadGitHubCLIToken(), Disabled: f.reading}
+					}, func() {
+						a.readGitHubCLIToken(m, f)
+					})
+				})
+			})
+			ui.Field(m.GistID(), func() {
+				formTextInput(&f.gistID).Placeholder(m.GistIDPlaceholder())
+			})
+		case settings.BackupFolder:
+			ui.Field(m.SyncFolderPath(), func() {
+				ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Width(style.Fill)).Children(func() {
+					formTextInput(&f.path).Placeholder(m.SyncFolderPlaceholder()).Label(m.SyncFolderPath()).Style(style.Grow(1), style.Shrink(1))
+					liveIconButton(func() IconButton {
+						return IconButton{Icon: icons.OpenFile, Label: m.ChooseSyncFolder(), Disabled: a.p.PickFolder == nil}
+					}, func() {
+						a.pickTargetFolder(m, f)
+					})
+				})
+			})
+		}
+		if kind != settings.BackupFolder {
+			ui.Field(m.FieldProxy(), func() {
+				a.proxySelect(m, &f.proxy, proxyPick{owner: f,
+					leave: func() { a.targetEditing = false },
+					back: func(id string) {
+						a.target, a.targetEditing = f, true
+						if id != "" {
+							f.proxy = id
+						}
+					}})
+			})
+		}
+		ui.Field(m.BackupKeep(), func() {
+			formNumberInput(&f.keep, 0, settings.BackupKeepMax, 1, m.BackupKeep(), false, nil)
+		})
+	})
+	ui.Text(m.BackupKeepNote()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+	switch kind {
+	case settings.BackupS3:
+		switchRow(tok, "bt:pathstyle", m.S3PathStyle(), m.S3PathStyleNote(), &f.pathStyle, false)
+	case settings.BackupGist:
+		ui.Text(m.GistTokenNote()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+		ui.Text(m.GistTokenCLINote()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+		notice("bt:gistnote", icons.Info, tok.Accent, m.GistNotice())
+	case settings.BackupFolder:
+		a.folderNotes(m, tok, f)
 	}
+	show(func() bool { return (kind == settings.BackupWebDAV || kind == settings.BackupS3) && plainHTTP(f.url) }, func() {
+		notice("bt:http", icons.Warning, tok.Warning, m.WarnPlainHTTP())
+	})
+	ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(tok.Line))
+	choose := func() bool { return f.chooses(a) }
+	typed := func() bool { return !choose() || f.source == pwCustom }
+	ph := func() string {
+		ph := ""
+		if f.ownKey() {
+			ph = m.PasswordUnchanged()
+		}
+		return ph
+	}
+	ui.Form(func() {
+		show(choose, func() {
+			passwordSource(m, "bt:source", &f.source)
+		})
+		show(typed, func() {
+			ui.Field(m.BackupPassword(), func() {
+				formTextInput(&f.password).Password(true).Placeholder(val(ph)).Disabled(val(func() bool { return f.busy }))
+			})
+			ui.Field(m.ConfirmPassword(), func() {
+				formTextInput(&f.confirm).Password(true).Placeholder(val(ph)).Disabled(val(func() bool { return f.busy }))
+			})
+		})
+	})
+	anew(func() int {
+		switch {
+		case typed():
+			return 1
+		case !a.settings.DefaultBackupPassword:
+			return 2
+		default:
+			return 3
+		}
+	}, func(v int) {
+		switch v {
+		case 1: // typed()
+			ui.Text(m.BackupPasswordNote()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+		case 2: // !a.settings.DefaultBackupPassword
+			notice("bt:nodefault", icons.Warning, tok.Warning, m.ErrDefaultBackupKeyMissing())
+		case 3: //
+			ui.Text(m.DefaultBackupPasswordUsed()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+		}
+	})
+	anew(func() bool { return f.busy }, func(v bool) {
+		switchRow(tok, "bt:secrets", m.BackupIncludeSecrets(), m.BackupIncludeSecretsNote(), &f.secrets, v)
+	})
+	ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(tok.Line))
+	anew(func() bool { return f.busy }, func(v bool) {
+		switchRow(tok, "bt:auto", m.AutoBackup(), m.AutoBackupNote(), &f.auto, v)
+	})
+	show(func() bool { return f.auto }, func() {
+		ui.Form(func() {
+			ui.Field(m.AutoBackupInterval(), func() {
+				formSegmented(&f.every, false, m.BackupEvery6Hours(), m.BackupEveryDay(), m.BackupEveryWeek()).Label(m.AutoBackupInterval())
+			})
+		})
+	})
+}
+
+// remoteListView is the sheet of a place's backups.
+func (a *App) remoteListView(m locales.Messages) {
+	anew(func() *remoteList { return a.remotes }, func(l *remoteList) {
+		if l == nil {
+			return
+		}
+		tok := currentTokens()
+		stickyModal(&a.listingRemote, func(panel ui.Element) {
+			sheet(panel, tok)
+			ui.Column().Style(style.Gap(18), style.Width(480), style.Shrink(1), style.MinHeight(0)).Children(func() {
+				ui.Row().Style(style.Gap(12), style.Align(style.Center)).Children(func() {
+					{
+						type made struct {
+							a *icons.Icon
+							b style.Color
+						}
+						anew(func() made { return made{targetIcon(l.target.Kind), tok.Tint(l.target.ID)} }, func(v made) {
+							tile(v.a, v.b, 36)
+						})
+					}
+					ui.Column().Style(style.Gap(1), style.Shrink(1)).Children(func() {
+						sheetTitle(m.RestoreFromTarget())
+						ui.Text(val(func() string { return l.target.Name })).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted), style.SingleLine(true))
+					})
+				})
+				anew(func() int {
+					switch {
+					case l.loading:
+						return 1
+					case len(l.objs) == 0 && l.err == nil:
+						return 2
+					case len(l.objs) > 0:
+						return 3
+					}
+					return 0
+				}, func(v int) {
+					switch v {
+					case 1: // l.loading
+						ui.Text(m.RemoteBackupsLoading()).Style(style.FontSize(theme.Body), style.TextColor(tok.TextMuted))
+					case 2: // len(l.objs) == 0 && l.err == nil
+						ui.Text(m.RemoteBackupsEmpty()).Style(style.FontSize(theme.Body), style.TextColor(tok.TextMuted))
+					case 3: // len(l.objs) > 0
+						device := func() string { return a.deviceID() }
+						sheetScroll(ui.ScrollView().Key("rl:scroll").Style(style.Shrink(1), style.MinHeight(0), style.MaxHeight(360))).Children(func() {
+							list := card(tok).Style(style.Width(style.Fill))
+							list.Children(func() {
+								g := &settingsGroup{tok: tok, card: list}
+								rows(func() []backup.Object { return l.objs }, func(_ int, o backup.Object) {
+									date := o.Time.Local().Format("2006-01-02 15:04")
+									label := func() string {
+										label := m.RemoteBackupOtherDevice(date, o.Device)
+										if o.Device == device() {
+											label = m.RemoteBackupThisDevice(date)
+										}
+										return label
+									}
+									note := ""
+									if o.Size > 0 {
+										note = humanSize(o.Size)
+									}
+									anew(label, func(v string) {
+										g.row(v, note, func() {
+											show(func() bool { return l.fetching == o.Name }, func() {
+												ui.Text(m.RemoteBackupDownloading()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+											}, func() {
+												liveIconButton(func() IconButton {
+													return IconButton{Icon: icons.CloudDownload, Label: m.RestoreThisBackup(), Disabled: l.fetching != "", Size: Small}
+												}, func() {
+													a.fetchRemote(m, l, o.Name)
+												})
+											})
+										})
+									})
+								})
+							})
+						})
+					}
+				})
+				show(func() bool { return l.err != nil }, func() {
+					ui.Text(val(func() string { return backupErrText(m, l.err) })).Style(style.FontSize(theme.Footnote), style.TextColor(tok.Danger))
+				})
+				ui.Box().Style(style.Height(1), style.Width(style.Fill), style.Background(tok.Line))
+				ui.Row().Style(style.Gap(8)).Children(func() {
+					ui.Spacer()
+					pill(m.Close(), false, false, false, func() {
+						a.listingRemote = false
+					})
+				})
+			})
+		})
+		when(func() bool { return !a.listingRemote && a.remotes == l }, func() {
+			a.remotes = nil
+		})
+	})
+}
+
+// pickTargetFolder has the folder place's path chosen in the system's
+// dialog.
+func (a *App) pickTargetFolder(m locales.Messages, f *targetForm) {
+	start := f.path
+	if !filepath.IsAbs(start) {
+		start = a.localHome()
+	}
+	title := m.ChooseSyncFolder()
+	go func() {
+		dir, err := a.p.PickFolder(title, start)
+		a.post(func() {
+			switch {
+			case a.target != f:
+			case err != nil:
+				f.err = m.ErrGeneric(err.Error())
+			case dir != "":
+				f.path, f.err, f.tested = dir, "", ""
+			}
+		})
+	}()
+}
+
+// readGitHubCLIToken fills the gist place's token field with the token
+// GitHub CLI is logged in with, read once off the UI thread; saving keeps
+// it in the encrypted local store as a typed one.
+func (a *App) readGitHubCLIToken(m locales.Messages, f *targetForm) {
+	if f.reading {
+		return
+	}
+	f.reading, f.err, f.tested = true, "", ""
+	ctx := a.cloudCtx
+	go func() {
+		tok, err := ghcli.Read(ctx)
+		a.post(func() {
+			f.reading = false
+			switch {
+			case a.target != f || targetKinds[f.kind] != settings.BackupGist:
+			case err != nil:
+				f.err = gitHubCLIErrText(m, err)
+			default:
+				f.secret, f.tested = tok, m.GitHubCLITokenRead()
+			}
+		})
+	}()
+}
+
+// gitHubCLIErrText says why GitHub CLI gave no token; never the token.
+func gitHubCLIErrText(m locales.Messages, err error) string {
+	var failed *ghcli.FailedError
+	switch {
+	case errors.Is(err, ghcli.ErrNotFound):
+		return m.ErrGitHubCLINotFound()
+	case errors.Is(err, ghcli.ErrTimeout):
+		return m.ErrGitHubCLITimeout()
+	case errors.Is(err, ghcli.ErrInvalid):
+		return m.ErrGitHubCLIInvalid()
+	case errors.As(err, &failed):
+		return m.ErrGitHubCLIFailed(failed.Hint)
+	}
+	return m.ErrGeneric(err.Error())
+}
+
+// folderNotes are what to know of a folder place.
+func (a *App) folderNotes(m locales.Messages, tok theme.Tokens, f *targetForm) {
+	places := func() []folder.Place { return a.knownPlaces(false) }
+	ui.Text(m.SyncFolderNote()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+	show(func() bool {
+		return runtime.GOOS == "darwin" && !slices.ContainsFunc(places(), func(p folder.Place) bool { return p.Name == folder.ICloudDrive })
+	}, func() {
+		notice("bt:icloud", icons.Info, tok.Accent, m.ICloudDriveOff())
+	})
 }

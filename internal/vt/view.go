@@ -51,13 +51,15 @@ func (t *Terminal) SnapshotInto(s *Snapshot, offset int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	offset = t.offset(offset)
+	appearance := t.screen().cursor
 	*s = Snapshot{
 		Cols: t.cols, Rows: t.rows,
 		Scrollback: t.scrollbackLen(), Offset: offset,
-		CursorStyle: t.style, CursorStyleSet: t.styleSet, CursorBlink: t.cursorBlink,
+		CursorStyle: appearance.shape, CursorStyleSet: appearance.explicit, CursorBlink: !appearance.steady,
 		Modes: t.modes,
 	}
 	s.Modes.AltScreen = t.altActive
+	s.Modes.KittyKeys = t.kittyKeys()
 	s.First = t.firstLine() + t.historyLen() - t.rows - offset
 	if cap(lines) < t.rows {
 		lines = make([]Line, t.rows)
@@ -89,6 +91,19 @@ func (t *Terminal) scrollbackLen() int {
 		return 0
 	}
 	return t.scrollback.len()
+}
+
+// Pushed is how many lines have scrolled off the primary screen in all,
+// those the scrollback keeps and those that fell off its top, for a view
+// scrolled back to stay on the lines it shows as output arrives; -1 on the
+// alternate screen, which has no scrollback.
+func (t *Terminal) Pushed() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.altActive {
+		return -1
+	}
+	return t.dropped + t.scrollback.len()
 }
 
 // offset is offset kept within the scrollback.

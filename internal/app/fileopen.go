@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
+	"github.com/Licoy/sshyard/internal/fileicons"
 	"os"
 	"path"
 	"path/filepath"
@@ -17,6 +17,7 @@ import (
 	"github.com/Licoy/sshyard/internal/sftpsvc"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/locales"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -55,7 +56,9 @@ func sideBase(remote bool, p string) string {
 
 // openEntry opens an entry of a side, as a double click or Enter does: a
 // folder lists, an image shows, a file made for another app asks how to
-// open it, and another file opens in a tab of the editor window of its host.
+// open it, and another file opens in a tab of the editor window of its host
+// (or where the settings say). A file an external editor's patterns name
+// opens in that editor, whatever it holds.
 func (a *App) openEntry(cn *conn, remote bool, e sftpsvc.Entry) {
 	sd := cn.fs.side(remote)
 	p := sidePath(remote, sd.dir, e.Name)
@@ -64,10 +67,19 @@ func (a *App) openEntry(cn *conn, remote bool, e sftpsvc.Entry) {
 		a.goTo(cn, remote, p)
 	case isImage(e):
 		a.openPreview(cn, remote, e.Name)
-	case appFile(e.Name):
-		a.askOpenWith(cn, &withAsk{remote: remote, path: p, size: e.Size})
 	default:
-		a.editFile(cn, remote, p, e.Size, false)
+		how, named := a.textEditor(e.Name)
+		if appFile(e.Name) && !named {
+			a.askOpenWith(cn, &withAsk{remote: remote, path: p, size: e.Size})
+			return
+		}
+		w := &withAsk{remote: remote, path: p, size: e.Size, how: how}
+		if named || remote && how != nil {
+			w.probe = !named
+			a.openExternal(cn, w, *how)
+		} else {
+			a.editIn(cn, w, false)
+		}
 	}
 }
 
@@ -76,7 +88,7 @@ type openAsk struct {
 	remote bool
 	path   string
 	size   int64
-	asText bool
+	run    func()
 }
 
 // openTimeout is how long opening or saving waits for the connection.
@@ -89,23 +101,36 @@ const editorHardReadLimit int64 = 256 << 20
 // it, else after asking about a large one. A file that is not
 // text asks how to open it instead, unless asText.
 func (a *App) editFile(cn *conn, remote bool, p string, size int64, asText bool) {
-	if ecn, ed := a.editorTab(cn.host.ID, remote, p); ed != nil {
-		a.showTab(ecn, ed)
+	a.editIn(cn, &withAsk{remote: remote, path: p, size: size}, asText)
+}
+
+func (a *App) editIn(cn *conn, w *withAsk, asText bool) {
+	if w.how == nil {
+		if ecn, ed := a.editorTab(cn, w.remote, w.path); ed != nil {
+			a.showTab(ecn, ed)
+			return
+		}
+	}
+	if w.remote && cn.fs.remote.client == nil {
 		return
 	}
-	if remote && cn.fs.remote.client == nil {
-		return
+	if !a.confirmOpen(cn, w, func() { a.readForEditor(cn, w, true, asText) }) {
+		a.readForEditor(cn, w, false, asText)
 	}
-	if size > int64(a.settings.OpenConfirmMB)<<20 {
-		cn.fs.open, cn.fs.openOpen = &openAsk{remote: remote, path: p, size: size, asText: asText}, true
-		return
+}
+
+func (a *App) confirmOpen(cn *conn, w *withAsk, run func()) bool {
+	if w.size <= int64(a.settings.OpenConfirmMB)<<20 {
+		return false
 	}
-	a.readForEditor(cn, remote, p, false, asText)
+	cn.fs.open, cn.fs.openOpen = &openAsk{remote: w.remote, path: w.path, size: w.size, run: run}, true
+	return true
 }
 
 // readForEditor reads a file for the editor, within the size opening
 // asks from (or the editor's ceiling once a larger one was confirmed).
-func (a *App) readForEditor(cn *conn, remote bool, p string, sizeConfirmed, asText bool) {
+func (a *App) readForEditor(cn *conn, w *withAsk, sizeConfirmed, asText bool) {
+	remote, p := w.remote, w.path
 	limit := min(int64(a.settings.OpenConfirmMB)<<20, editorHardReadLimit)
 	if sizeConfirmed {
 		limit = editorHardReadLimit
@@ -126,9 +151,15 @@ func (a *App) readForEditor(cn *conn, remote bool, p string, sizeConfirmed, asTe
 			data, ver, err = sftpsvc.ReadLocalFile(p, limit)
 		}
 		a.post(func() {
+			if cn.id != 0 && a.conns[cn.id] != cn {
+				return
+			}
 			switch {
 			case err != nil:
 				a.openFailed(cn, sideBase(remote, p), err)
+			case w.how != nil && sftpsvc.LooksText(data):
+				// Another app reads encodings the editor does not.
+				a.openExternal(cn, &withAsk{remote: remote, path: p, size: ver.Size, data: data, ver: ver}, *w.how)
 			case !asText && !sftpsvc.IsText(data):
 				a.askOpenWith(cn, &withAsk{remote: remote, path: p, size: ver.Size, data: data, ver: ver})
 			default:
@@ -141,30 +172,35 @@ func (a *App) readForEditor(cn *conn, remote bool, p string, sizeConfirmed, asTe
 // openFailed says, in the window of cn, that the file name did not open.
 func (a *App) openFailed(cn *conn, name string, err error) {
 	a.toastIn(cn, func(m locales.Messages) ui.Toast {
-		return ui.Toast{Title: m.OpenFailed(shownName(name), securityErrorText(m, err)), Type: "error"}
+		return ui.Toast{Title: m.OpenFailed(shownName(name), externalErrorText(m, err)), Type: "error"}
 	})
 }
 
 // openAskView confirms opening a large file in the editor.
-func (a *App) openAskView(c *ui.Context, cn *conn, m locales.Messages) {
-	fs := cn.fs
-	ask := fs.open
-	if ask == nil {
-		return
-	}
-	// The name may be the server's: shown as in the skip notice, so that
-	// it cannot break the line or reorder what the question says.
-	name := shownName(sideBase(ask.remote, ask.path))
-	msg := m.OpenLargeMessage(name, humanSize(ask.size))
-	if !ask.remote {
-		msg = m.OpenLargeLocalMessage(name, humanSize(ask.size))
-	}
-	if ui.AlertDialog(c.Key("openask"), &fs.openOpen, m.OpenLargeTitle(), msg, m.Cancel(), m.OpenAnyway()) == 1 {
-		a.readForEditor(cn, ask.remote, ask.path, true, ask.asText)
-	}
-	if !fs.openOpen && fs.open == ask {
-		fs.open = nil
-	}
+func (a *App) openAskView(cn *conn, m locales.Messages) {
+	anew(func() *filesState { return cn.fs }, func(fs *filesState) {
+		anew(func() *openAsk { return fs.open }, func(ask *openAsk) {
+			if ask == nil {
+				return
+			}
+			// The name may be the server's: shown as in the skip notice, so that
+			// it cannot break the line or reorder what the question says.
+			name := func() string { return shownName(sideBase(ask.remote, ask.path)) }
+			msg := func() string {
+				msg := m.OpenLargeMessage(name(), humanSize(ask.size))
+				if !ask.remote {
+					msg = m.OpenLargeLocalMessage(name(), humanSize(ask.size))
+				}
+				return msg
+			}
+			confirm(&fs.openOpen, func() string { return m.OpenLargeTitle() }, msg, m.Cancel(), m.OpenAnyway(), func() {
+				ask.run()
+			})
+			when(func() bool { return !fs.openOpen && fs.open == ask }, func() {
+				fs.open = nil
+			})
+		})
+	})
 }
 
 // withAsk asks how to open a file the app does not show: in its default
@@ -176,6 +212,8 @@ type withAsk struct {
 	size   int64
 	data   []byte
 	ver    sftpsvc.Version
+	how    *extHow
+	probe  bool
 }
 
 func (a *App) askOpenWith(cn *conn, w *withAsk) {
@@ -186,183 +224,80 @@ func (a *App) askOpenWith(cn *conn, w *withAsk) {
 // one chosen; a remote file a program could be made to look like a
 // document asks first.
 func (a *App) openWith(cn *conn, remote bool, p string, size int64, choose bool, m locales.Messages) {
-	w := &withAsk{remote: remote, path: p, size: size}
-	if remote && sftpsvc.Executable(path.Base(p)) {
-		a.askOpenWith(cn, w)
-		return
-	}
-	a.openOutside(cn, w, choose, m)
+	a.editExternally(cn, remote, p, size, extHow{system: !choose, choose: choose, title: m.ChooseAppTitle(shownName(sideBase(remote, p)))})
 }
 
 // withView is the sheet asking how to open a file the app does not show.
-func (a *App) withView(c *ui.Context, cn *conn, tok theme.Tokens, m locales.Messages) {
-	fs := cn.fs
-	w := fs.with
-	if w == nil {
-		return
-	}
-	name := sideBase(w.remote, w.path)
-	sheet(ui.Modal(c.Key("openwith"), &fs.withOpen, func() {
-		ui.Column(c).Gap(14).Width(380).Children(func() {
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				fileImage(c, entryIcon(sftpsvc.Entry{Name: name}), 30)
-				ui.Text(c, m.OpenWithTitle(shownName(name))).FontSize(theme.Title3).FontWeight(600).Shrink(1).MinWidth(0).SingleLine()
-			})
-			ui.Text(c, m.OpenWithMessage()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-			if w.remote {
-				ui.Text(c, m.OpenWithCopyNote()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-				if sftpsvc.Executable(name) {
-					col := tok.Warning
-					ui.Row(c).FillWidth().Padding(6, 10).Gap(theme.Space(2)).AlignItems(ui.Start).
-						Radius(theme.RadiusControl).Background(col.Alpha(0.12)).Border(1, col.Alpha(0.22)).Children(func() {
-						ui.Icon(c, icons.Warning.SVG).Size(14, 14).Shrink(0).TextColor(col).Margin(2, 0, 0, 0)
-						ui.Text(c, m.OpenExecMessage(shownName(name))).FontSize(theme.Footnote).Grow(1).Shrink(1)
-					})
-				}
-			}
-			ui.Column(c).Gap(8).FillWidth().Margin(4, 0, 0, 0).Children(func() {
-				choice := func(label string, primary, disabled bool) bool {
-					el, ok := pillEl(c, label, primary, false, disabled)
-					el.FillWidth()
-					return ok
-				}
-				if choice(m.OpenWithDefault(), true, a.p.OpenPath == nil) {
-					fs.withOpen = false
-					a.openOutside(cn, w, false, m)
-				}
-				if choice(m.ChooseApp(), false, a.p.OpenWith == nil) {
-					fs.withOpen = false
-					a.openOutside(cn, w, true, m)
-				}
-				if choice(m.OpenAsText(), false, false) {
-					fs.withOpen = false
-					if w.data != nil {
-						a.openFileEditor(cn, w.remote, w.path, w.data, w.ver)
-					} else {
-						a.editFile(cn, w.remote, w.path, w.size, true)
-					}
-				}
-				if w.remote && choice(m.DownloadTo(), false, a.p.PickFolder == nil) {
-					fs.withOpen = false
-					a.downloadTo(cn, []string{w.path}, m)
-				}
-				if choice(m.Cancel(), false, false) {
-					fs.withOpen = false
-				}
-			})
-		})
-	}), tok)
-	if !fs.withOpen && fs.with == w {
-		fs.with = nil
-	}
-}
-
-// openOutside opens a file of a side in another app: its default one, or
-// one the user chooses. A remote file is copied to the pane's folder of
-// the cache first, which only the user can read, and opens from there:
-// what is changed in the copy is not uploaded.
-func (a *App) openOutside(cn *conn, w *withAsk, choose bool, m locales.Messages) {
-	name := sideBase(w.remote, w.path)
-	title := m.ChooseAppTitle(shownName(name))
-	if !w.remote {
-		a.openLocalApp(cn, w.path, choose, title, "")
-		return
-	}
-	// Before anything is written: the name comes from the server, and
-	// must be safe as a local name and stay in the copy's folder.
-	if err := sftpsvc.SafeName(name); err != nil {
-		a.openFailed(cn, name, err)
-		return
-	}
-	local, err := a.copyPath(&cn.fs.copies, name)
-	if err != nil {
-		a.openFailed(cn, name, err)
-		return
-	}
-	if w.data != nil {
-		if err := writeLocalCopy(local, w.data, 0o600); err != nil {
-			os.RemoveAll(filepath.Dir(local))
-			a.openFailed(cn, name, err)
-			return
-		}
-		os.Chmod(local, 0o600) // whatever the umask
-		a.openLocalApp(cn, local, choose, title, name)
-		return
-	}
-	id := cn.fs.transfers.Add(sftpsvc.Download, w.path, local, name)
-	cn.fs.opens = append(cn.fs.opens, pendingOpen{id: id, local: local, name: name, choose: choose, title: title})
-}
-
-// pendingOpen is a remote file downloading into a copy, to open in
-// another app once it is there.
-type pendingOpen struct {
-	id          int // the transfer
-	local, name string
-	choose      bool
-	title       string
-}
-
-// pendingOpens opens the copies downloaded since the last frame, and
-// forgets those that failed or were canceled.
-func (a *App) pendingOpens(cn *conn) {
-	fs := cn.fs
-	if len(fs.opens) == 0 {
-		return
-	}
-	byID := map[int]sftpsvc.Transfer{}
-	for _, t := range fs.transfers.List() {
-		byID[t.ID] = t
-	}
-	left := fs.opens[:0]
-	for _, o := range fs.opens {
-		t, ok := byID[o.id]
-		switch {
-		case !ok || t.State == sftpsvc.Canceled:
-			os.RemoveAll(filepath.Dir(o.local))
-		case t.State == sftpsvc.Failed:
-			os.RemoveAll(filepath.Dir(o.local))
-			a.openFailed(cn, o.name, t.Err)
-		case t.State == sftpsvc.Done:
-			local := o.local
-			if t.Destination != "" {
-				local = t.Destination
-			}
-			os.Chmod(local, 0o600)
-			a.openLocalApp(cn, local, o.choose, o.title, o.name)
-		default:
-			left = append(left, o)
-		}
-	}
-	fs.opens = left
-}
-
-// openLocalApp opens the local file p in its default app, or in one the user
-// chooses (title asks for it), off the UI thread. copied, when set, is
-// the name of the remote file p is a copy of, which a toast in the window
-// of cn says.
-func (a *App) openLocalApp(cn *conn, p string, choose bool, title, copied string) {
-	open := a.p.OpenPath
-	if choose && a.p.OpenWith != nil {
-		open = func(p string) error { return a.p.OpenWith(p, title) }
-	} else if choose {
-		open = nil
-	}
-	if open == nil {
-		a.openFailed(cn, filepath.Base(p), errors.New("no app to open files with"))
-		return
-	}
-	go func() {
-		err := open(p)
-		a.post(func() {
-			if err != nil {
-				a.openFailed(cn, filepath.Base(p), err)
+func (a *App) withView(cn *conn, tok theme.Tokens, m locales.Messages) {
+	anew(func() *filesState { return cn.fs }, func(fs *filesState) {
+		anew(func() *withAsk { return fs.with }, func(w *withAsk) {
+			if w == nil {
 				return
 			}
-			if copied != "" {
-				a.toastIn(cn, func(m locales.Messages) ui.Toast { return ui.Toast{Title: m.OpenedLocally(shownName(copied))} })
-			}
+			name := func() string { return sideBase(w.remote, w.path) }
+			modal(&fs.withOpen, func(panel ui.Element) {
+				sheet(panel, tok)
+				ui.Column().Style(style.Gap(14), style.Width(380)).Children(func() {
+					ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+						anew(func() *fileicons.Icon { return entryIcon(sftpsvc.Entry{Name: name()}) }, func(v *fileicons.Icon) {
+							fileImage(v, 30)
+						})
+						ui.Text(val(func() string { return m.OpenWithTitle(shownName(name())) })).Style(style.FontSize(theme.Title3), style.FontWeight(600), style.Shrink(1), style.MinWidth(0), style.SingleLine(true))
+					})
+					ui.Text(m.OpenWithMessage()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+					show(func() bool { return w.remote }, func() {
+						ui.Text(m.OpenWithCopyNote()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+						show(func() bool { return sftpsvc.Executable(name()) }, func() {
+							col := tok.Warning
+							ui.Row().Style(style.Width(style.Fill), style.Padding(6, 10), style.Gap(theme.Space(2)), style.Align(style.Start), style.Radius(theme.RadiusControl), style.Background(col.Alpha(0.12)), style.BorderWidth(1), style.BorderColor(col.Alpha(0.22))).Children(func() {
+								ui.Icon(icons.Warning.SVG).Style(style.Width(14), style.Height(14), style.NoShrink(true), style.TextColor(col), style.Margin(2, 0, 0, 0))
+								ui.Text(val(func() string { return m.OpenExecMessage(shownName(name())) })).Style(style.FontSize(theme.Footnote), style.Grow(1), style.Shrink(1))
+							})
+						})
+					})
+					ui.Column().Style(style.Gap(8), style.Width(style.Fill), style.Margin(4, 0, 0, 0)).Children(func() {
+						choice := func(label string, primary, disabled bool, do func()) {
+							pill(label, primary, false, disabled, func() {
+								fs.withOpen = false
+								do()
+							}).Style(style.Width(style.Fill))
+						}
+						switch {
+						case w.how == nil:
+							choice(m.OpenWithDefault(), true, a.p.OpenPath == nil, func() {
+								a.openOutside(cn, w, extHow{system: true})
+							})
+							choice(m.ChooseApp(), false, a.p.OpenWith == nil, func() {
+								a.openOutside(cn, w, extHow{choose: true, title: m.ChooseAppTitle(shownName(name()))})
+							})
+						default:
+							label := m.OpenWithDefault()
+							if w.how.choose {
+								label = m.ChooseApp()
+							} else if w.how.editor != nil {
+								label = m.OpenAnyway()
+							}
+							choice(label, true, false, func() { a.openOutside(cn, w, *w.how) })
+						}
+						choice(m.OpenAsText(), false, false, func() {
+							if w.data != nil {
+								a.openFileEditor(cn, w.remote, w.path, w.data, w.ver)
+							} else {
+								a.editFile(cn, w.remote, w.path, w.size, true)
+							}
+						})
+						if w.remote {
+							choice(m.DownloadTo(), false, a.p.PickFolder == nil, func() { a.downloadTo(cn, []string{w.path}, m) })
+						}
+						choice(m.Cancel(), false, false, func() {})
+					})
+				})
+			})
+			when(func() bool { return !fs.withOpen && fs.with == w }, func() {
+				fs.with = nil
+			})
 		})
-	}()
+	})
 }
 
 // localCopies are the copies of remote files a files pane opened in
@@ -393,7 +328,9 @@ func (a *App) copyPath(lc *localCopies, name string) (string, error) {
 			return "", err
 		}
 		b := make([]byte, 6)
-		rand.Read(b)
+		if _, err := rand.Read(b); err != nil {
+			return "", err
+		}
 		// Named for this process, so that a later start knows when it is
 		// gone (cleanCache).
 		dir := filepath.Join(root, strconv.Itoa(os.Getpid())+"-"+hex.EncodeToString(b))

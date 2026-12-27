@@ -317,8 +317,9 @@ func (t *Terminal) oscDone() {
 	t.osc52 = false
 	s := string(t.osc)
 	num, rest, _ := strings.Cut(s, ";")
-	// A tmux passthrough may carry only a clipboard write or a title.
-	if t.onlyOSC && num != "0" && num != "2" && num != "52" {
+	// A tmux passthrough may carry only a clipboard write, a title or an
+	// OSC 133 prompt mark.
+	if t.onlyOSC && num != "0" && num != "2" && num != "52" && num != "133" {
 		return
 	}
 	switch num {
@@ -330,6 +331,35 @@ func (t *Terminal) oscDone() {
 		if h, d := cwdURL(rest); d != "" {
 			t.cwd, t.cwdHost = d, h
 			t.cwdReports++
+		}
+	case "133":
+		mark, tail, hasTail := strings.Cut(rest, ";")
+		switch mark {
+		case "A":
+			t.osc133Seen = true
+			t.cmdRunning = false
+			t.promptSeq++
+		case "B":
+			t.osc133Seen = true
+			t.cmdRunning = false
+		case "C":
+			t.osc133Seen = true
+			t.cmdRunning = true
+			t.cmdStartSeq++
+		case "D":
+			t.osc133Seen = true
+			t.cmdRunning = false
+			t.cmdDoneSeq++
+			if hasTail {
+				param, _, _ := strings.Cut(tail, ";")
+				if code, err := strconv.Atoi(param); err == nil {
+					t.hasExitCode = true
+					t.exitCode = code
+					break
+				}
+			}
+			t.hasExitCode = false
+			t.exitCode = 0
 		}
 	case "1337":
 		if d, ok := strings.CutPrefix(rest, "CurrentDir="); ok && strings.HasPrefix(d, "/") {
@@ -407,18 +437,7 @@ func (t *Terminal) csi(final byte) {
 	if len(t.inter) > 0 {
 		switch {
 		case t.inter[0] == ' ' && final == 'q':
-			param := t.param(0, 1)
-			switch param {
-			case 1, 2:
-				t.style, t.styleSet = CursorBlock, true
-			case 3, 4:
-				t.style, t.styleSet = CursorUnderline, true
-			case 5, 6:
-				t.style, t.styleSet = CursorBar, true
-			}
-			if param >= 1 && param <= 6 {
-				t.cursorBlink = param%2 == 1
-			}
+			t.screen().setCursorStyle(t.param(0, 0))
 		case t.inter[0] == '!' && final == 'p':
 			t.softReset()
 		}
@@ -430,12 +449,25 @@ func (t *Terminal) csi(final byte) {
 			t.setPrivateModes(true)
 		case 'l':
 			t.setPrivateModes(false)
+		case 'u':
+			t.reply("\x1b[?" + strconv.Itoa(t.kittyKeys()) + "u")
 		}
 		return
 	}
 	if t.private != 0 {
-		if t.private == '>' && final == 'c' {
+		switch {
+		case t.private == '>' && final == 'c':
 			t.reply("\x1b[>0;10;1c")
+		case final == 'u':
+			t.kittyKeysCSI(t.private)
+		case t.private == '>' && final == 'm' && t.param(0, 0) == 4:
+			// CSI > 4 ; n m sets modifyOtherKeys, CSI > 4 m resets it.
+			t.modes.ModifyOtherKeys = 0
+			if len(t.params) > 1 && t.params[1] >= 0 {
+				t.modes.ModifyOtherKeys = min(t.params[1], 2)
+			}
+		case t.private == '>' && final == 'n' && t.param(0, 0) == 4:
+			t.modes.ModifyOtherKeys = 0
 		}
 		return
 	}
@@ -589,6 +621,73 @@ func (t *Terminal) csi(final byte) {
 	}
 }
 
+// maxKittyKeys is how many entries a kitty keyboard flags stack keeps;
+// a push beyond it drops the oldest.
+const maxKittyKeys = 16
+
+func (t *Terminal) screen() *screen {
+	if t.altActive {
+		return &t.alt
+	}
+	return &t.primary
+}
+
+func (s *screen) setCursorStyle(param int) {
+	var shape CursorStyle
+	switch param {
+	case 0: // A zero or omitted DECSCUSR parameter restores user preferences.
+		s.cursor = cursorAppearance{}
+		return
+	case 1, 2:
+		shape = CursorBlock
+	case 3, 4:
+		shape = CursorUnderline
+	case 5, 6:
+		shape = CursorBar
+	default:
+		return
+	}
+	s.cursor = cursorAppearance{shape: shape, explicit: true, steady: param%2 == 0}
+}
+
+// kittyKeys are the kitty keyboard flags in effect on the screen shown.
+func (t *Terminal) kittyKeys() int {
+	if k := t.screen().keys; len(k) > 0 {
+		return k[len(k)-1]
+	}
+	return 0
+}
+
+// kittyKeysCSI applies CSI > flags u (push), CSI < n u (pop n) and
+// CSI = flags ; mode u (set, or 2 add, or 3 remove flags) to the
+// screen's stack, keeping only the supported flags.
+func (t *Terminal) kittyKeysCSI(private byte) {
+	s := t.screen()
+	switch private {
+	case '>':
+		if len(s.keys) == maxKittyKeys {
+			s.keys = append(s.keys[:0], s.keys[1:]...)
+		}
+		s.keys = append(s.keys, t.param(0, 0)&KittyDisambiguate)
+	case '<':
+		s.keys = s.keys[:len(s.keys)-min(t.param(0, 1), len(s.keys))]
+	case '=':
+		flags := t.param(0, 0) & KittyDisambiguate
+		if len(s.keys) == 0 {
+			s.keys = append(s.keys, 0)
+		}
+		top := &s.keys[len(s.keys)-1]
+		switch t.param(1, 1) {
+		case 1:
+			*top = flags
+		case 2:
+			*top |= flags
+		case 3:
+			*top &^= flags
+		}
+	}
+}
+
 func (t *Terminal) softReset() {
 	t.modes.CursorVisible = true
 	t.modes.Origin = false
@@ -629,6 +728,14 @@ func (t *Terminal) setPrivateModes(on bool) {
 		case 1004:
 			t.modes.FocusReport = on
 		case 2004:
+			if !t.altActive {
+				if on && !t.modes.BracketedPaste {
+					t.pasteSeen = true
+					t.pasteEnable++
+				} else if !on && t.modes.BracketedPaste {
+					t.pasteDisable++
+				}
+			}
 			t.modes.BracketedPaste = on
 		case 47, 1047:
 			t.switchScreen(on, false)
@@ -654,6 +761,7 @@ func (t *Terminal) switchScreen(alt, saveCursor bool) {
 		}
 		t.altActive = true
 		t.alt.lines = t.blankLines(t.rows)
+		t.alt.cursor = t.primary.cursor
 	} else {
 		t.altActive = false
 		if saveCursor {

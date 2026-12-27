@@ -21,7 +21,7 @@ func shownText(t *testing.T, tt *ui.Tester, c *conn, s string) {
 	waitFor(t, tt, "the output "+s, func() bool {
 		return strings.Contains(c.s.Term.Text(vt.Pos{}, vt.Pos{Col: 79}), s)
 	})
-	tt.Frame()
+	frame(tt)
 }
 
 // TestTerminalRightClick: a right click opens the menu by default; set
@@ -35,12 +35,12 @@ func TestTerminalRightClick(t *testing.T) {
 	shownText(t, tt, c, "hello world")
 	x, y := cellPoint(t, tt, c, 1, 0)
 
-	tt.RightClickAt(x, y)
+	tt.RightClickAt(ui.Point{X: x, Y: y})
 	if menuOf(a) == nil {
 		t.Fatal("the default right click opened no menu")
 	}
 	a.menu = dropMenu{}
-	tt.Frame()
+	frame(tt)
 
 	set := func(mode string) {
 		s := a.Settings()
@@ -52,7 +52,7 @@ func TestTerminalRightClick(t *testing.T) {
 	set(settings.RightClickPaste)
 	sh.take()
 	tt.SetClipboard("pasted")
-	tt.RightClickAt(x, y)
+	tt.RightClickAt(ui.Point{X: x, Y: y})
 	expectRead(t, tt, sh, "pasted")
 	if menuOf(a) != nil {
 		t.Error("a pasting right click opened the menu")
@@ -62,21 +62,21 @@ func TestTerminalRightClick(t *testing.T) {
 	r, _ := tt.Find("Terminal box")
 	lx, ly := x-r.X, y-r.Y
 	cb := &keptClipboard{}
-	c.tv.input(ui.InputEvent{Kind: ui.InputPointerDown, X: lx, Y: ly, Clicks: 2}, cb)
-	c.tv.input(ui.InputEvent{Kind: ui.InputPointerUp, X: lx, Y: ly}, cb)
+	c.tv.input(inputEvent{Kind: inputPointerDown, X: lx, Y: ly, Clicks: 2}, cb)
+	c.tv.input(inputEvent{Kind: inputPointerUp, X: lx, Y: ly}, cb)
 	if c.tv.SelectedText() != "hello" {
 		t.Fatalf("double click selected %q", c.tv.SelectedText())
 	}
 	tt.SetClipboard("")
 	sh.take()
-	tt.RightClickAt(x, y)
-	tt.Frame()
+	tt.RightClickAt(ui.Point{X: x, Y: y})
+	frame(tt)
 	if tt.Clipboard() != "hello" || c.tv.selected {
 		t.Errorf("copy or paste with a selection: clipboard %q, still selected %v", tt.Clipboard(), c.tv.selected)
 	}
-	tt.RightClickAt(x, y)
+	tt.RightClickAt(ui.Point{X: x, Y: y})
 	expectRead(t, tt, sh, "hello")
-	if c.tv.input(ui.InputEvent{Kind: ui.InputPointerDown, Button: 1, X: lx, Y: ly, Mods: ui.Shift, Clicks: 1}, cb) {
+	if c.tv.input(inputEvent{Kind: inputPointerDown, Button: 1, X: lx, Y: ly, Mods: ui.Shift, Clicks: 1}, cb) {
 		t.Error("Shift+right click taken: no menu")
 	}
 }
@@ -94,8 +94,8 @@ func TestCopyOnSelect(t *testing.T) {
 	lx, ly := x-r.X, y-r.Y
 	selectWord := func() string {
 		cb := &keptClipboard{}
-		c.tv.input(ui.InputEvent{Kind: ui.InputPointerDown, X: lx, Y: ly, Clicks: 2}, cb)
-		c.tv.input(ui.InputEvent{Kind: ui.InputPointerUp, X: lx, Y: ly}, cb)
+		c.tv.input(inputEvent{Kind: inputPointerDown, X: lx, Y: ly, Clicks: 2}, cb)
+		c.tv.input(inputEvent{Kind: inputPointerUp, X: lx, Y: ly}, cb)
 		return cb.text
 	}
 	if got := selectWord(); got != "" {
@@ -103,11 +103,11 @@ func TestCopyOnSelect(t *testing.T) {
 	}
 
 	a.openSettings(prefTerminal)
-	tt.SetSize(1200, 760)
-	tt.Frame()
+	tt.Resize(1200, 760)
+	frame(tt)
 	scrollToSetting(t, tt, "Copy or paste")
 	mustClick(t, tt, "Copy or paste")
-	tt.Frame()
+	frame(tt)
 	if a.settings.TerminalRightClick != settings.RightClickCopyPaste {
 		t.Errorf("chose %q, want copy or paste", a.settings.TerminalRightClick)
 	}
@@ -117,11 +117,11 @@ func TestCopyOnSelect(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.page = pageWorkspace
-	tt.SetSize(1200, 760)
-	tt.Frame()
+	tt.Resize(1200, 760)
+	frame(tt)
 	// The pane takes the settings with its next event.
-	tt.Move(x, y)
-	tt.Frame()
+	tt.MoveTo(ui.Point{X: x, Y: y})
+	frame(tt)
 	if !c.tv.copyOnSelect {
 		t.Fatal("the terminal did not take the setting")
 	}
@@ -139,19 +139,19 @@ func TestOpenLink(t *testing.T) {
 	a.setSidebarHidden(true)
 	shownText(t, tt, c, "end")
 	x, y := cellPoint(t, tt, c, 12, 0)
-	tt.ClickAt(x, y)
-	tt.Frame()
+	tt.ClickAt(ui.Point{X: x, Y: y})
+	frame(tt)
 	if got := tt.OpenedURLs(); len(got) != 0 {
 		t.Fatalf("a plain click opened %q", got)
 	}
 	ox, _ := cellPoint(t, tt, c, 1, 0)
-	tt.ClickAtWith(linkMods(), ox, y)
-	tt.Frame()
+	clickAtWith(tt, linkMods(), ui.Point{X: ox, Y: y})
+	frame(tt)
 	if got := tt.OpenedURLs(); len(got) != 0 {
 		t.Fatalf("a click off the link opened %q", got)
 	}
-	tt.ClickAtWith(linkMods(), x, y)
-	tt.Frame()
+	clickAtWith(tt, linkMods(), ui.Point{X: x, Y: y})
+	frame(tt)
 	if got := tt.OpenedURLs(); len(got) != 1 || got[0] != "https://example.com/x?a=1" {
 		t.Fatalf("opened %q", got)
 	}

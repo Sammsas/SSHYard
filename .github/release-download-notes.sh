@@ -39,7 +39,7 @@ cat <<EOF
 
 ### macOS
 
-macOS 12 or later. Extract the ZIP and drag \`SSHYard.app\` to \`Applications\`.
+macOS 13 or later. Extract the ZIP and drag \`SSHYard.app\` to \`Applications\`.
 
 | Architecture | Download |
 | --- | --- |

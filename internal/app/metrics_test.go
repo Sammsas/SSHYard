@@ -43,14 +43,19 @@ func linuxFrames(gpu bool) []string {
 	return []string{wrapFrame(a), wrapFrame(b)}
 }
 
-// frameExec writes frames, then a heartbeat until the channel closes.
+// frameExec answers the metrics command (session.MetricsCommand) with
+// frames, then a heartbeat until the channel closes; any other command
+// (a read of a shell's folder, see probeCwd) is not found.
 type frameExec struct {
 	frames  []string
 	starts  atomic.Int32
 	running atomic.Int32
 }
 
-func (f *frameExec) run(ch ssh.Channel, _ string) int {
+func (f *frameExec) run(ch ssh.Channel, cmd string) int {
+	if !strings.HasPrefix(cmd, "sh -s -- ") {
+		return 127
+	}
 	f.starts.Add(1)
 	f.running.Add(1)
 	defer f.running.Add(-1)
@@ -123,11 +128,16 @@ func hasLatency(tt *ui.Tester) bool {
 func waitSample(t *testing.T, tt *ui.Tester) {
 	t.Helper()
 	waitForIn(t, tt, 2*time.Second, "metrics sample", func() bool {
-		return tt.HasText("CPU 50%") &&
-			tt.HasText("Memory 4.0G/8.0G, swap 1.0G/2.0G") &&
-			tt.HasText("Disk 40%") &&
-			tt.HasText("Load 0.15 0.10 0.05") &&
-			tt.HasText("Network up") &&
+		// By name: Texts leaves out a label that only joins its texts.
+		names := " "
+		for _, n := range tt.AccessAll() {
+			names += n.Name + "\n"
+		}
+		return strings.Contains(names, "CPU 50%") &&
+			strings.Contains(names, "Memory 4.0G/8.0G, swap 1.0G/2.0G") &&
+			strings.Contains(names, "Disk 40%") &&
+			strings.Contains(names, "Load 0.15 pts") &&
+			strings.Contains(names, "Network up") &&
 			hasLatency(tt)
 	})
 }
@@ -143,8 +153,26 @@ func terminalsUp(a *App) int {
 }
 
 func TestMetricsFormat(t *testing.T) {
-	if p, ok := loadPct(session.Reading{LoadOK: true, Load1: 1, Cores: make([]session.Core, 4)}); !ok || p != 25 {
-		t.Errorf("load of 1 on 4 cores: %v %v", p, ok)
+	for _, tc := range []struct {
+		name string
+		rd   session.Reading
+		want string
+	}{
+		{"quarter capacity", session.Reading{LoadOK: true, Load1: 1, CPUCount: 4}, "25%"},
+		{"over capacity", session.Reading{LoadOK: true, Load1: 3.60, CPUCount: 2}, "180%"},
+		{"idle", session.Reading{LoadOK: true, CPUCount: 4}, "0%"},
+		{"unknown CPU count", session.Reading{LoadOK: true, Load1: 3.60}, ""},
+		{"unknown load", session.Reading{CPUCount: 4}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ""
+			if p, ok := loadPct(tc.rd); ok {
+				got = fmtPct(p)
+			}
+			if got != tc.want {
+				t.Errorf("load percentage = %q, want %q", got, tc.want)
+			}
+		})
 	}
 	if fmtKB(4194304) != "4.0G" || fmtKB(8388608) != "8.0G" || fmtKB(1048576) != "1.0G" || fmtKB(2097152) != "2.0G" {
 		t.Fatalf("sizes %s %s %s %s", fmtKB(4194304), fmtKB(8388608), fmtKB(1048576), fmtKB(2097152))
@@ -162,7 +190,7 @@ func TestMetricsBarAndCollector(t *testing.T) {
 	waitSample(t, tt)
 
 	a.SplitFocused(layout.Right)
-	tt.Frame()
+	frame(tt)
 	a.SplitFocused(layout.Right)
 	waitFor(t, tt, "three terminals", func() bool { return terminalsUp(a) == 3 })
 	key := c.s.Config().Key
@@ -190,7 +218,7 @@ func TestMetricsBarAndCollector(t *testing.T) {
 		}
 	}
 	a.CloseSession(one)
-	tt.Frame()
+	frame(tt)
 	if ex.starts.Load() != 1 || ex.running.Load() != 1 || a.pool.Shared(key) != 3 {
 		t.Fatalf("after one close: starts %d running %d shared %d", ex.starts.Load(), ex.running.Load(), a.pool.Shared(key))
 	}
@@ -227,12 +255,12 @@ func TestMetricsBarMenu(t *testing.T) {
 	if err := chooseMenu(a, tt, "Open Settings"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
+	frame(tt)
 	if a.page != pageSettings || a.prefNow() != prefMonitoring {
 		t.Fatalf("settings page %v %q", a.page, a.prefNow())
 	}
 	a.page = pageWorkspace
-	tt.Frame()
+	frame(tt)
 	waitSample(t, tt)
 	// The sample on screen predates the settings page: wait for the
 	// collector, which settings stops, to come back.
@@ -243,7 +271,7 @@ func TestMetricsBarMenu(t *testing.T) {
 	if err := chooseMenu(a, tt, "Hide metrics bar for this host"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
+	frame(tt)
 	got, ok := a.Store().Get(h.ID)
 	if !ok || got.Metrics != assets.MetricsOff {
 		t.Fatalf("host metrics %q", got.Metrics)
@@ -275,7 +303,7 @@ func TestMetricsHideSaveError(t *testing.T) {
 	if err := chooseMenu(a, tt, "Hide metrics bar for this host"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
+	frame(tt)
 	got, ok := a.Store().Get(h.ID)
 	if !ok || got.Metrics == assets.MetricsOff {
 		t.Fatalf("stored host metrics %q", got.Metrics)
@@ -306,19 +334,19 @@ func TestMetricsBarHidden(t *testing.T) {
 
 	a.SetMinimized(true)
 	waitForIn(t, tt, 5*time.Second, "minimize stops", func() bool { return ex.running.Load() == 0 })
-	tt.Frame()
+	frame(tt)
 	if ex.running.Load() != 0 {
 		t.Fatal("collector restarted while minimised")
 	}
 	a.SetMinimized(false)
-	tt.Frame()
+	frame(tt)
 	waitFor(t, tt, "restore", func() bool { return ex.running.Load() == 1 && ex.starts.Load() == 2 })
 
 	a.page = pageSettings
-	tt.Frame()
+	frame(tt)
 	waitForIn(t, tt, 5*time.Second, "settings hides", func() bool { return ex.running.Load() == 0 })
 	a.page = pageWorkspace
-	tt.Frame()
+	frame(tt)
 	waitFor(t, tt, "show again", func() bool { return ex.running.Load() == 1 && ex.starts.Load() == 3 })
 }
 
@@ -356,13 +384,13 @@ func TestMetricsToggles(t *testing.T) {
 	}
 	a.Connect(off.ID, openAt{})
 	waitFor(t, tt, "off connected", func() bool { return a.focused().s.Status().State == session.Connected })
-	tt.Frame()
-	tt.Frame()
+	frame(tt)
+	frame(tt)
 	if ex.starts.Load() != 0 {
 		t.Fatalf("host off: starts %d", ex.starts.Load())
 	}
 	a.CloseSession(a.focused().id)
-	tt.Frame()
+	frame(tt)
 
 	s := a.Settings()
 	s.MetricsEnabled = false
@@ -372,13 +400,13 @@ func TestMetricsToggles(t *testing.T) {
 	follow := addHost(t, a, srv, "follow", "secret")
 	a.Connect(follow.ID, openAt{})
 	waitFor(t, tt, "follow connected", func() bool { return a.focused().s.Status().State == session.Connected })
-	tt.Frame()
-	tt.Frame()
+	frame(tt)
+	frame(tt)
 	if ex.starts.Load() != 0 {
 		t.Fatalf("global off: starts %d", ex.starts.Load())
 	}
 	a.CloseSession(a.focused().id)
-	tt.Frame()
+	frame(tt)
 
 	force := addHost(t, a, srv, "force", "secret")
 	force.Metrics = assets.MetricsOn
@@ -387,8 +415,8 @@ func TestMetricsToggles(t *testing.T) {
 	}
 	a.Connect(force.ID, openAt{})
 	waitFor(t, tt, "force connected", func() bool { return a.focused().s.Status().State == session.Connected })
-	tt.Frame()
-	tt.Frame()
+	frame(tt)
+	frame(tt)
 	if ex.starts.Load() != 0 {
 		t.Fatalf("global off, host on: starts %d", ex.starts.Load())
 	}
@@ -396,7 +424,7 @@ func TestMetricsToggles(t *testing.T) {
 	if err := a.ApplySettings(s); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
+	frame(tt)
 	waitSample(t, tt)
 	if ex.starts.Load() != 1 {
 		t.Fatalf("host on with global on: starts %d", ex.starts.Load())
@@ -405,16 +433,16 @@ func TestMetricsToggles(t *testing.T) {
 
 func TestMetricsMountCommits(t *testing.T) {
 	a, tt := newTestApp(t)
-	tt.SetSize(1200, 1400)
+	tt.Resize(1200, 1400)
 	a.openSettings(prefMonitoring)
-	tt.Frame()
+	frame(tt)
 	r, ok := tt.Find("Extra mount point")
 	if !ok {
 		t.Fatal("no mount field")
 	}
-	tt.ClickAt(r.X+r.W+90, r.Y+r.H)
+	tt.ClickAt(ui.Point{X: r.X + r.W + 90, Y: r.Y + r.H})
 	tt.Type("/mnt/data")
-	tt.Frame()
+	frame(tt)
 	if got := a.Settings().MetricsMount; got != "" {
 		t.Fatalf("saved on keystroke: %q", got)
 	}
@@ -423,14 +451,14 @@ func TestMetricsMountCommits(t *testing.T) {
 		t.Fatalf("enter saved %q", got)
 	}
 	tt.Type("x")
-	tt.Frame()
+	frame(tt)
 	if got := a.Settings().MetricsMount; got != "/mnt/data" {
 		t.Fatalf("saved while still typing: %q", got)
 	}
 	if err := tt.Click("1 s"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
+	frame(tt)
 	if got := a.Settings().MetricsMount; got != "/mnt/datax" {
 		t.Fatalf("blur saved %q", got)
 	}
@@ -438,11 +466,11 @@ func TestMetricsMountCommits(t *testing.T) {
 
 func TestMetricsSettingsControls(t *testing.T) {
 	a, tt := newTestApp(t)
-	tt.SetSize(1200, 1400)
+	tt.Resize(1200, 1400)
 	a.openSettings(prefMonitoring)
-	tt.Frame()
+	frame(tt)
 	mustClick(t, tt, "10 s")
-	tt.Frame()
+	frame(tt)
 	if a.Settings().MetricsInterval != 10 {
 		t.Fatalf("interval %d", a.Settings().MetricsInterval)
 	}
@@ -452,14 +480,14 @@ func TestMetricsSettingsControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.openEditor(&h)
-	tt.Frame()
+	frame(tt)
 	mustClick(t, tt, "Off")
-	tt.Frame()
+	frame(tt)
 	if a.form == nil || a.form.metricsIdx != 2 {
 		t.Fatalf("index %v", a.form)
 	}
 	mustClick(t, tt, "Save")
-	tt.Frame()
+	frame(tt)
 	got, ok := a.Store().Get(h.ID)
 	if !ok || got.Metrics != assets.MetricsOff {
 		t.Fatalf("saved %q", got.Metrics)
@@ -493,10 +521,10 @@ func TestHostMetricsDisabledWhenGlobalOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.openEditor(&h)
-	tt.Frame()
+	frame(tt)
 	scrollEditorTo(t, tt, "Off")
 	mustClick(t, tt, "Off")
-	tt.Frame()
+	frame(tt)
 	if a.form == nil || a.form.metricsIdx != 2 {
 		t.Fatalf("index %v", a.form)
 	}
@@ -506,8 +534,9 @@ func TestHostMetricsDisabledWhenGlobalOff(t *testing.T) {
 	if err := a.ApplySettings(s); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
-	mustClick(t, tt, "Off")
+	frame(tt)
+	tt.Click("Off") // disabled, it takes no click
+	frame(tt)
 	if a.form.metricsIdx != 0 {
 		t.Fatalf("index %d", a.form.metricsIdx)
 	}

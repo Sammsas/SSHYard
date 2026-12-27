@@ -1,16 +1,21 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Licoy/sshyard/internal/adb"
 	"github.com/Licoy/sshyard/internal/assets"
 	"github.com/Licoy/sshyard/internal/icons"
 	"github.com/Licoy/sshyard/internal/serial"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/locales"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -18,16 +23,23 @@ import (
 // tests can stand in.
 var serialPorts = serial.Ports
 
+// adbDevices lists the devices of this computer's adb server; a variable
+// so that tests can stand in.
+var adbDevices = adb.Devices
+
 // stopBitChoices are the stop-bit settings, as the editor offers them.
 var stopBitChoices = []serial.StopBits{serial.Stop1, serial.Stop1Half, serial.Stop2}
 
-// streamForm is the editor's fields for Telnet and serial hosts.
+// streamForm is the editor's fields for Telnet, serial and ADB hosts.
 type streamForm struct {
 	// proto is the protocol's index in protocols.
 	proto int
 	// device and the settings are a serial host's line; dataBits is the
-	// index of 5..8, stopBits of stopBitChoices.
+	// index of 5..8, stopBits of stopBitChoices. baudText is the baud
+	// field's text, baud what it reads as (badBaud when it reads as no
+	// rate).
 	device             string
+	baudText           string
 	baud               int
 	dataBits, stopBits int
 	parity             serial.Parity
@@ -41,6 +53,19 @@ type streamForm struct {
 	newLine   int
 	backspace int
 	localEcho bool
+	// adb are the Android devices found for an ADB host.
+	adb adbList
+}
+
+// adbList is the Android devices the adb server has, as the editor
+// offers them: read once looked for, busy while it is, err when it
+// could not be.
+type adbList struct {
+	devices []adb.Device
+	read    bool
+	busy    bool
+	err     error
+	pick    string
 }
 
 // protocol is the protocol chosen.
@@ -55,6 +80,7 @@ func (f *hostForm) protocol() assets.Protocol {
 // host for nil.
 func (f *hostForm) loadStream(h *assets.Host) {
 	f.baud, f.dataBits = serial.DefaultBaud, 3
+	defer func() { f.baudText = strconv.Itoa(f.baud) }()
 	if h == nil {
 		return
 	}
@@ -68,6 +94,19 @@ func (f *hostForm) loadStream(h *assets.Host) {
 		f.dataBits = min(3, max(0, sc.DataBits-5))
 		f.stopBits = max(0, slices.Index(stopBitChoices, sc.StopBits))
 	}
+}
+
+// badBaud is the rate a baud field that reads as none gives: Validate
+// rejects it, so the host is not saved.
+const badBaud = -1
+
+// baudOf is the rate typed in a baud field, badBaud for none.
+func baudOf(text string) int {
+	b, err := serial.ParseBaud(text)
+	if err != nil {
+		return badBaud
+	}
+	return b
 }
 
 // applyStream puts the stream fields into h.
@@ -101,12 +140,39 @@ func (a *App) setProtocol(m locales.Messages, f *hostForm, prev int) {
 			f.auth = a.askLabel(m)
 		}
 	}
-	if port := strings.TrimSpace(f.port); p != assets.ProtoSerial && (port == "" || port == strconv.Itoa(old.DefaultPort())) {
+	if port := strings.TrimSpace(f.port); p.DefaultPort() != 0 && (port == "" || port == strconv.Itoa(old.DefaultPort())) {
 		f.port = strconv.Itoa(p.DefaultPort())
 	}
 	if p == assets.ProtoSerial && !f.portsRead {
 		f.readPorts()
 	}
+}
+
+// readADBDevices asks the adb server for its devices, off the UI thread,
+// starting it if need be, and picks the first ready one for a host that
+// has no device yet.
+func (a *App) readADBDevices(f *hostForm) {
+	if f.adb.busy {
+		return
+	}
+	f.adb.read, f.adb.busy = true, true
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		list, err := adbDevices(ctx)
+		a.post(func() {
+			f.adb.devices, f.adb.err, f.adb.busy = list, err, false
+			if strings.TrimSpace(f.address) != "" {
+				return
+			}
+			for _, d := range list {
+				if d.Ready() {
+					f.address = d.Serial
+					return
+				}
+			}
+		})
+	}()
 }
 
 // readPorts looks for the serial ports, and picks the first for a host
@@ -120,85 +186,187 @@ func (f *hostForm) readPorts() {
 }
 
 // protocolField is the editor's protocol switch.
-func (a *App) protocolField(c *ui.Context, m locales.Messages, f *hostForm) {
-	ui.Field(c, m.FieldProtocol(), func() {
-		prev := f.proto
-		if formSegmented(c.Key("f:proto"), &f.proto, false, m.ProtocolSSH(), m.ProtocolTelnet(), m.ProtocolSerial()).Label(m.FieldProtocol()).Changed() {
+func (a *App) protocolField(m locales.Messages, f *hostForm) {
+	sideField(m.FieldProtocol(), func() {
+		var prev int
+		linked(&prev, func() int { return f.proto })
+		formSegmented(&f.proto, false, m.ProtocolSSH(), m.ProtocolTelnet(), m.ProtocolSerial(), m.ProtocolRdp(), m.ProtocolAdb()).Label(m.FieldProtocol()).OnChange(func() {
 			a.setProtocol(m, f, prev)
-		}
+		})
 	})
 }
 
 // serialFields are a serial host's port and line settings.
-func (a *App) serialFields(c *ui.Context, m locales.Messages, tok theme.Tokens, f *hostForm) {
-	if !f.portsRead {
+func (a *App) serialFields(m locales.Messages, tok theme.Tokens, f *hostForm) {
+	when(func() bool { return !f.portsRead }, func() {
 		f.readPorts()
-	}
-	ui.Field(c, m.FieldDevice(), func() {
-		ui.Column(c).Gap(6).FillWidth().Children(func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-				formTextInput(c.Key("f:device"), &f.device).Placeholder(devicePlaceholder()).Label(m.FieldDevice()).Grow(1).Shrink(1)
-				if (IconButton{Icon: icons.Refresh, Label: m.RefreshPorts()}).Clicked(c, "f:ports") {
+	})
+	sideField(m.FieldDevice(), func() {
+		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+			ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Width(style.Fill)).Children(func() {
+				formTextInput(&f.device).Placeholder(val(devicePlaceholder)).Label(m.FieldDevice()).Style(style.Grow(1), style.Shrink(1))
+				IconButton{Icon: icons.Refresh, Label: m.RefreshPorts()}.Show(func() {
 					f.readPorts()
-				}
+				})
 			})
-			if len(f.ports) == 0 {
-				ui.Text(c, m.NoSerialPorts()).FontSize(theme.Caption).TextColor(tok.TextMuted)
-				return
-			}
-			f.portPick = m.FieldDevice()
-			if slices.Contains(f.ports, strings.TrimSpace(f.device)) {
-				f.portPick = strings.TrimSpace(f.device)
-			}
-			all := append([]string{m.FieldDevice()}, f.ports...)
-			if formSelect(c.Key("f:portpick"), &f.portPick, all).Label(m.FieldDevice()).FillWidth().Changed() && f.portPick != m.FieldDevice() {
-				f.device = f.portPick
-			}
+			show(func() bool { return len(f.ports) == 0 }, func() {
+				ui.Text(m.NoSerialPorts()).Style(style.FontSize(theme.Caption), style.TextColor(tok.TextMuted))
+			}, func() {
+				linked(&f.portPick, func() string {
+					if port := strings.TrimSpace(f.device); slices.Contains(f.ports, port) {
+						return port
+					}
+					return m.FieldDevice()
+				})
+				all := func() []string { return append([]string{m.FieldDevice()}, f.ports...) }
+				formSelect(&f.portPick, all()).Label(m.FieldDevice()).Style(style.Width(style.Fill)).OnChange(func() {
+					if f.portPick != m.FieldDevice() {
+						f.device = f.portPick
+					}
+				})
+			})
 		})
 	})
-	ui.Field(c, m.FieldBaud(), func() {
-		bauds := make([]string, 0, len(serial.Bauds)+1)
+	sideField(m.FieldBaud(), func() {
+		bauds := make([]string, 0, len(serial.Bauds))
 		for _, b := range serial.Bauds {
 			bauds = append(bauds, strconv.Itoa(b))
 		}
-		baud := strconv.Itoa(f.baud)
-		if !slices.Contains(bauds, baud) {
-			bauds = append(bauds, baud)
-		}
-		if formSelect(c.Key("f:baud"), &baud, bauds).Label(m.FieldBaud()).Width(140).Changed() {
-			if b, err := strconv.Atoi(baud); err == nil {
-				f.baud = b
-			}
-		}
+		linked(&f.baud, func() int { return baudOf(f.baudText) })
+		bad := func() bool { return f.baud == badBaud }
+		ui.Column().Style(style.Gap(theme.Space(1))).Children(func() {
+			in := formComboInput(&f.baudText, func() []string { return bauds }).Label(m.FieldBaud()).Style(style.Width(140)).Invalid(val(bad))
+			in.Style(style.Dynamic(val(func() style.Attr {
+				if bad() {
+					return style.Of(style.BorderWidth(1), style.BorderColor(tok.Danger))
+				}
+				return style.Of()
+			})))
+			show(bad, func() {
+				ui.Text(m.BaudInvalid(strconv.Itoa(serial.MaxBaud))).Style(style.FontSize(theme.Caption), style.TextColor(tok.Danger), style.Width(220))
+			})
+		})
 	})
-	ui.Field(c, m.FieldDataBits(), func() {
-		formSegmented(c.Key("f:databits"), &f.dataBits, false, "5", "6", "7", "8").Label(m.FieldDataBits())
+	sideField(m.FieldDataBits(), func() {
+		formSegmented(&f.dataBits, false, "5", "6", "7", "8").Label(m.FieldDataBits())
 	})
-	ui.Field(c, m.FieldParity(), func() {
+	sideField(m.FieldParity(), func() {
 		labels, codes := parityChoices(m)
-		lbl := labels[max(0, slices.Index(codes, f.parity))]
-		if formSelect(c.Key("f:parity"), &lbl, labels).Label(m.FieldParity()).Width(140).Changed() {
+		var lbl string
+		linked(&lbl, func() string {
+			lbl := labels[max(0, slices.Index(codes, f.parity))]
+			return lbl
+		})
+		formSelect(&lbl, labels).Label(m.FieldParity()).Style(style.Width(140)).OnChange(func() {
 			f.parity = codes[max(0, slices.Index(labels, lbl))]
-		}
+		})
 	})
-	ui.Field(c, m.FieldStopBits(), func() {
-		formSegmented(c.Key("f:stopbits"), &f.stopBits, false, "1", "1.5", "2").Label(m.FieldStopBits())
+	sideField(m.FieldStopBits(), func() {
+		formSegmented(&f.stopBits, false, "1", "1.5", "2").Label(m.FieldStopBits())
 	})
+}
+
+// adbFields are an ADB host's device: typed, or picked from those the
+// adb server has.
+func (a *App) adbFields(m locales.Messages, tok theme.Tokens, f *hostForm) {
+	when(func() bool { return !f.adb.read }, func() {
+		a.readADBDevices(f)
+	})
+	sideField(m.FieldAdbDevice(), func() {
+		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+			ui.Row().Style(style.Gap(6), style.Align(style.Center), style.Width(style.Fill)).Children(func() {
+				formTextInput(&f.address).Placeholder("192.168.1.20:5555").Label(m.FieldAdbDevice()).Style(style.Grow(1), style.Shrink(1))
+				liveIconButton(func() IconButton {
+					return IconButton{Icon: icons.Refresh, Label: m.RefreshAdbDevices(), Disabled: f.adb.busy}
+				}, func() {
+					a.readADBDevices(f)
+				})
+			})
+			muted := func(s string) {
+				ui.Text(s).Style(style.FontSize(theme.Caption), style.TextColor(tok.TextMuted))
+			}
+			anew(func() int {
+				switch {
+				case f.adb.busy:
+					return 1
+				case f.adb.err != nil:
+					return 2
+				case len(f.adb.devices) == 0:
+					return 3
+				default:
+					return 4
+				}
+			}, func(v int) {
+				switch v {
+				case 1: // f.adb.busy
+					muted(m.AdbSearching())
+				case 2: // f.adb.err != nil
+					anew(func() string { return adbListErrText(m, f.adb.err) }, func(v string) {
+						muted(v)
+					})
+				case 3: // len(f.adb.devices) == 0
+					muted(m.NoAdbDevices())
+				case 4: // the devices found
+					anewValue(func() []adb.Device { return f.adb.devices }, func(devices []adb.Device) {
+						labels := []string{m.FieldAdbDevice()}
+						for _, d := range devices {
+							labels = append(labels, adbDeviceLabel(m, d))
+						}
+						linked(&f.adb.pick, func() string {
+							i := slices.IndexFunc(devices, func(d adb.Device) bool { return d.Serial == strings.TrimSpace(f.address) })
+							return labels[i+1]
+						})
+						formSelect(&f.adb.pick, labels).Label(m.FieldAdbDevice()).Style(style.Width(style.Fill)).OnChange(func() {
+							if i := slices.Index(labels, f.adb.pick); i > 0 {
+								f.address = devices[i-1].Serial
+							}
+						})
+					})
+				}
+			})
+			muted(m.AdbDeviceHint())
+		})
+	})
+}
+
+// adbDeviceLabel names a device in the editor's list: its serial number,
+// its model and, when no shell can open on it, why.
+func adbDeviceLabel(m locales.Messages, d adb.Device) string {
+	s := d.Serial
+	if d.Model != "" {
+		s += " · " + d.Model
+	}
+	switch {
+	case d.Ready():
+	case d.State == "unauthorized" || d.State == "authorizing":
+		s += " (" + m.AdbStateUnauthorized() + ")"
+	default:
+		s += " (" + m.AdbStateUnavailable() + ")"
+	}
+	return s
+}
+
+// adbListErrText explains a device list that could not be read.
+func adbListErrText(m locales.Messages, err error) string {
+	if errors.Is(err, adb.ErrNoADB) {
+		return m.ErrAdbMissing()
+	}
+	return m.ErrAdbServer()
 }
 
 // streamTermFields are what Return and Backspace send and the local echo
 // of a Telnet or serial host.
-func (a *App) streamTermFields(c *ui.Context, m locales.Messages, tok theme.Tokens, f *hostForm) {
-	ui.Field(c, m.FieldNewLine(), func() {
-		formSegmented(c.Key("f:newline"), &f.newLine, false, newLineLabels...).Label(m.FieldNewLine())
+func (a *App) streamTermFields(m locales.Messages, tok theme.Tokens, f *hostForm) {
+	sideField(m.FieldNewLine(), func() {
+		formSegmented(&f.newLine, false, newLineLabels...).Label(m.FieldNewLine())
 	})
-	ui.Field(c, m.FieldBackspace(), func() {
-		formSegmented(c.Key("f:backspace"), &f.backspace, false, backspaceLabels...).Label(m.FieldBackspace())
+	sideField(m.FieldBackspace(), func() {
+		formSegmented(&f.backspace, false, backspaceLabels...).Label(m.FieldBackspace())
 	})
-	ui.Field(c, "", func() {
-		ui.Column(c).Gap(6).Children(func() {
-			formCheckbox(c.Key("f:echo"), &f.localEcho, m.LocalEcho())
-			ui.Text(c, m.LocalEchoHint()).FontSize(theme.Caption).TextColor(tok.TextMuted)
+	sideField("", func() {
+		ui.Column().Style(style.Gap(6)).Children(func() {
+			formCheckbox(&f.localEcho, m.LocalEcho())
+			ui.Text(m.LocalEchoHint()).Style(style.FontSize(theme.Caption), style.TextColor(tok.TextMuted))
 		})
 	})
 }

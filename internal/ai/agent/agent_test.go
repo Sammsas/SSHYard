@@ -177,6 +177,52 @@ func TestRedactBeforeSendKeepsTimeline(t *testing.T) {
 	}
 }
 
+// TestRedactKeepsToolArgumentsJSON: masking a secret at the end of a command
+// leaves the arguments a JSON object, in the request after the call and in
+// every later one, while the command runs as the model wrote it.
+func TestRedactKeepsToolArgumentsJSON(t *testing.T) {
+	const args = `{"command":"mysql -uroot -pAbc123","reason":"check"}`
+	model := &scriptModel{replies: []llm.Message{
+		{Role: "assistant", ToolCalls: []llm.ToolCall{
+			{ID: "c1", Name: "run_command", Arguments: `{"command":"uptime"}`},
+			{ID: "c2", Name: "run_command", Arguments: args},
+		}},
+		{Role: "assistant", Content: "done"},
+		{Role: "assistant", Content: "again"},
+	}}
+	tools := &fakeTools{output: "ok"}
+	s := New(Config{Model: model, Gate: &recordGate{allow: true}, Tools: tools, Redact: true})
+	for _, q := range []string{"check it", "go on"} {
+		if err := s.Turn(t.Context(), q, HostMeta{Name: "web"}, "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(model.reqs) != 3 || len(tools.calls) != 2 {
+		t.Fatalf("%d requests, %d calls", len(model.reqs), len(tools.calls))
+	}
+	for i, req := range model.reqs[1:] {
+		seen := 0
+		for _, m := range req.Messages {
+			for _, c := range m.ToolCalls {
+				seen++
+				var got map[string]string
+				if err := json.Unmarshal([]byte(c.Arguments), &got); err != nil {
+					t.Fatalf("request %d: arguments %q: %v", i+1, c.Arguments, err)
+				}
+				if c.ID == "c2" && (got["command"] != "mysql -uroot -p[REDACTED]" || got["reason"] != "check") {
+					t.Fatalf("request %d: arguments %q", i+1, c.Arguments)
+				}
+			}
+		}
+		if seen != 2 {
+			t.Fatalf("request %d has %d calls", i+1, seen)
+		}
+	}
+	if h := s.History(); toolArgs(h[1]) != `{"command":"uptime"}`+args {
+		t.Fatalf("kept arguments %q", toolArgs(h[1]))
+	}
+}
+
 func TestTerminalIsUntrustedAndHostOnce(t *testing.T) {
 	model := &scriptModel{replies: []llm.Message{
 		{Role: "assistant", Content: "first"},
@@ -369,6 +415,25 @@ func TestThinkingIsAnEvent(t *testing.T) {
 	}
 }
 
+func TestUsageIsAnEvent(t *testing.T) {
+	want := &llm.Usage{Input: 4096, Output: 32, Total: 4128}
+	model := &scriptModel{usage: want, replies: []llm.Message{{Role: "assistant", Content: "ok"}}}
+	s := New(Config{Model: model, Gate: &recordGate{allow: true}, Tools: &fakeTools{}})
+	var ev []Event
+	if err := s.Turn(t.Context(), "hi", HostMeta{Name: "web"}, "", collect(&ev)); err != nil {
+		t.Fatal(err)
+	}
+	var got *llm.Usage
+	for _, e := range ev {
+		if e.Kind == EventUsage {
+			got = e.Usage
+		}
+	}
+	if got != want {
+		t.Fatalf("usage event = %+v, want %+v (events %+v)", got, want, ev)
+	}
+}
+
 func TestToolErrorContinuesTheTurn(t *testing.T) {
 	model := &scriptModel{replies: []llm.Message{
 		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1", Name: "run_command", Arguments: `{"command":"df"}`}}},
@@ -450,6 +515,7 @@ func TestNilGateRefusesToRun(t *testing.T) {
 type scriptModel struct {
 	replies []llm.Message
 	think   string
+	usage   *llm.Usage
 	reqs    []llm.Request
 }
 
@@ -474,6 +540,9 @@ func (m *scriptModel) Stream(_ context.Context, req llm.Request, emit func(llm.E
 		}
 		if msg.Content != "" {
 			emit(llm.Event{Content: msg.Content})
+		}
+		if m.usage != nil {
+			emit(llm.Event{Usage: m.usage})
 		}
 	}
 	if msg.Role == "" {

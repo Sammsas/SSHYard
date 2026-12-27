@@ -30,6 +30,13 @@ type Breaker interface {
 	Break(d time.Duration) error
 }
 
+// ScreenClearer is a Stream whose other end keeps a screen of its own,
+// as a Windows console does, which must be told when the terminal clears
+// its screen: ConPTY would otherwise draw the prompt on its old row again.
+type ScreenClearer interface {
+	ClearScreen() error
+}
+
 // ErrNoBreak is Break on a session whose connection cannot send one.
 var ErrNoBreak = errors.New("session: this connection cannot send a break")
 
@@ -56,13 +63,23 @@ func (s *Session) connectStream(open func(cols, rows int) (Stream, error), lg *l
 	s.Term.ResetOutputStream()
 	s.Term.ResetInputModes(true)
 	s.mu.Lock()
+	// The first frame may have resized the terminal while the local PTY
+	// was opening. Keep the size check and publication under the same
+	// lock, releasing it for the OS call and checking for newer sizes.
+	for s.opts.Local && !s.closed && (cols != s.cols || rows != s.rows) {
+		cols, rows = s.cols, s.rows
+		s.mu.Unlock()
+		if err := p.Resize(cols, rows); err != nil {
+			return s.abortStream(p, err)
+		}
+		s.mu.Lock()
+	}
 	if s.closed {
 		s.mu.Unlock()
-		p.Close()
-		return context.Canceled
+		return s.abortStream(p, context.Canceled)
 	}
 	out := &streamOut{done: make(chan struct{})}
-	in := &serializedInput{WriteCloser: p, enters: &s.enters}
+	in := &serializedInput{WriteCloser: p, enters: &s.enters, userEnters: &s.userEnters, inAt: &s.inAt}
 	if !s.opts.Local {
 		in.WriteCloser = &streamInput{Stream: p, newline: newline(s.opts.NewLine), echo: s.echoer()}
 		in.reply = p
@@ -78,6 +95,18 @@ func (s *Session) connectStream(open func(cols, rows int) (Stream, error), lg *l
 	}()
 	s.changed()
 	return nil
+}
+
+// abortStream closes a stream before its reader starts. ConPTY waits
+// for its output to drain on close, even when opening was cancelled.
+func (s *Session) abortStream(p Stream, cause error) error {
+	if s.opts.Local {
+		go io.Copy(io.Discard, p)
+	}
+	if err := p.Close(); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
 }
 
 // connectOpen connects a session of Options.Open: it reads the
@@ -113,6 +142,9 @@ func (s *Session) serveStream(ctx context.Context, p Stream) error {
 		// A server that never answers a probe does not take them: it is
 		// not lost for that.
 		go s.keepAlive(kctx, func() error { _, err := pr.Probe(kctx); return err }, true, lost)
+	}
+	if !s.opts.Local {
+		go s.idleLoop(kctx)
 	}
 	var err error
 	select {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Licoy/sshyard/internal/settings"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -29,7 +31,7 @@ func editorOn(t *testing.T, a *App, tt interface {
 	if err := chooseMenu(a, tt, "Edit"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
+	frame(tt)
 }
 
 // A remote file opens in the editor in a window of its own, on its own
@@ -55,14 +57,14 @@ func TestEditorWindow(t *testing.T) {
 
 	// Edit and save: the file is what the editor holds.
 	ed.st.Buffer.Set("two\nlines\n")
-	et.Frame()
+	frame(et)
 	if !et.HasText("Edited") {
 		t.Error("not marked edited")
 	}
 	waitFor(t, et, "window edited", func() bool { _, edited, _, _ := w.state(); return edited })
 	mustClick(t, et, "Save")
 	waitFor(t, et, "saved", func() bool { return read(file) == "two\nlines\n" && !ed.saving })
-	et.Frame()
+	frame(et)
 	if ed.st.Buffer.Modified() || et.HasText("Edited") {
 		t.Error("still edited after saving")
 	}
@@ -70,7 +72,7 @@ func TestEditorWindow(t *testing.T) {
 	// Changed on the server meanwhile: asks; reload takes the server's.
 	write(t, file, "changed elsewhere\n")
 	ed.st.Buffer.Set("mine\n")
-	et.Frame()
+	frame(et)
 	a.saveTab(ec, ed, false)
 	waitFor(t, et, "conflict", func() bool { return et.HasText("Changed on the server") })
 	mustClick(t, et, "Reload")
@@ -98,7 +100,7 @@ func TestEditorWindow(t *testing.T) {
 	// Closing with unsaved changes asks; Cancel keeps it, Don't Save
 	// closes it and its connection.
 	ed.st.Buffer.Set("unsaved\n")
-	et.Frame()
+	frame(et)
 	if w.userClose() {
 		t.Fatal("closed with unsaved changes")
 	}
@@ -131,7 +133,7 @@ func TestEditorWindowSaveOnClose(t *testing.T) {
 		t.Errorf("syntax %q", ed.lang)
 	}
 	ed.st.Buffer.Set("package other\n")
-	et.Frame()
+	frame(et)
 	w.userClose()
 	waitFor(t, et, "close question", func() bool { return et.HasText("Save changes to “main.go”?") })
 	// Save, the default button: the toolbar's Save shares the name.
@@ -149,8 +151,7 @@ func TestEditorLocalFile(t *testing.T) {
 	wins := fakeWindows(a)
 	file := filepath.Join(dir, "local.txt")
 	waitFor(t, tt, "listing", func() bool { return tt.HasText("local.txt") })
-	mustClick(t, tt, "local.txt")
-	mustClick(t, tt, "local.txt")
+	mustDoubleClick(t, tt, "local.txt")
 	w, et, ec := openedWindow(t, a, tt, wins, 1)
 	ed := shown(ec)
 	if !ec.ed.local || ec.s != nil || ed.st.Buffer.String() != "local.txt" {
@@ -158,7 +159,7 @@ func TestEditorLocalFile(t *testing.T) {
 	}
 	waitFor(t, et, "title", func() bool { title, _, _, _ := w.state(); return title == "local.txt — Local" })
 	ed.st.Buffer.Set("edited\n")
-	et.Frame()
+	frame(et)
 	mustClick(t, et, "Save")
 	waitFor(t, et, "saved", func() bool { return read(file) == "edited\n" && !ed.saving })
 	if n := len(fc.fs.transfers.List()); n != 0 {
@@ -193,7 +194,7 @@ func TestOpenConfirmations(t *testing.T) {
 		t.Fatalf("no large file question in %q", tt.Texts())
 	}
 	mustClick(t, tt, "Cancel")
-	tt.Frame()
+	frame(tt)
 	if len(wins.list()) != 0 || tt.HasText("Open a large file?") {
 		t.Fatal("opened after cancel")
 	}
@@ -239,7 +240,7 @@ func TestOpenLargeBinaryRequiresBothConfirmations(t *testing.T) {
 		t.Fatal("size confirmation also opened binary content")
 	}
 	mustClick(t, tt, "Cancel")
-	tt.Frame()
+	frame(tt)
 	if len(wins.list()) != 0 || fc.fs.openOpen || fc.fs.withOpen {
 		t.Fatal("binary cancel opened an editor")
 	}
@@ -293,8 +294,8 @@ func TestOpenConfirmationCannotBypassHardReadLimit(t *testing.T) {
 	}
 }
 
-// A remote file opens in another app from a copy in the cache, which
-// only the user can read: what is changed there is not uploaded. A file
+// A remote file opens in another app from a tracked copy in the cache,
+// which only the user can read. A file
 // made for another app asks how to open it; the app can be chosen.
 func TestOpenWithDefaultApp(t *testing.T) {
 	a, tt, fc, root := filesPane(t)
@@ -303,7 +304,17 @@ func TestOpenWithDefaultApp(t *testing.T) {
 	a.p.OpenPath = func(p string) error { mu.Lock(); opened = append(opened, p); mu.Unlock(); return nil }
 	a.p.OpenWith = func(p, title string) error { mu.Lock(); chosen = append(chosen, p+"|"+title); mu.Unlock(); return nil }
 	a.p.CacheDir = filepath.Join(t.TempDir(), "cache")
-	count := func(s *[]string) int { mu.Lock(); defer mu.Unlock(); return len(*s) }
+	a.settings.ExternalUpload = settings.ExternalUploadAsk
+	launched := func(calls *[]string) bool {
+		for _, ed := range fc.fs.edits {
+			if ed.launching {
+				return false
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return len(*calls) == 1
+	}
 	file := filepath.Join(root, "conf.ini")
 	write(t, file, "a=1\n")
 	write(t, filepath.Join(root, "doc.pdf"), "%PDF-1.4")
@@ -313,8 +324,10 @@ func TestOpenWithDefaultApp(t *testing.T) {
 	if err := chooseMenu(a, tt, "Open With Default App"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "opened", func() bool { return count(&opened) == 1 })
+	waitFor(t, tt, "opened", func() bool { return launched(&opened) })
+	mu.Lock()
 	local := opened[0]
+	mu.Unlock()
 	if pane := filepath.Base(filepath.Dir(filepath.Dir(local))); !strings.HasPrefix(pane, strconv.Itoa(os.Getpid())+"-") {
 		t.Errorf("pane folder %q not named for the process", pane)
 	}
@@ -329,27 +342,53 @@ func TestOpenWithDefaultApp(t *testing.T) {
 	if fi, _ := os.Stat(local); fi.Mode().Perm() != wantMode {
 		t.Errorf("copy mode %v", fi.Mode())
 	}
-	waitFor(t, tt, "toast", func() bool { return tt.HasText("Opened a copy of conf.ini. Changes made there aren’t uploaded.") })
-	// Saving it there uploads nothing.
-	os.WriteFile(local, []byte("a=2\n"), 0o600)
-	time.Sleep(200 * time.Millisecond)
-	tt.Frame()
+	// Found by its copy: the test server's remote paths differ by platform.
+	byCopy := func() *extEdit {
+		for _, ed := range fc.fs.edits {
+			if ed.local == local {
+				return ed
+			}
+		}
+		return nil
+	}
+	if ed := byCopy(); ed == nil || path.Base(ed.remote) != "conf.ini" || ed.state != extWatching {
+		t.Fatalf("default app opened an untracked copy: %+v", ed)
+	}
+
+	// Choose the PDF's app before saving conf.ini can open an upload prompt.
+	mustDoubleClick(t, tt, "doc.pdf")
+	waitFor(t, tt, "open with", func() bool { return tt.HasText("Open “doc.pdf”") })
+	mustClick(t, tt, "Choose App…")
+	waitFor(t, tt, "chosen", func() bool { return launched(&chosen) })
+	mu.Lock()
+	choice, opens := chosen[0], len(opened)
+	mu.Unlock()
+	if p, title, _ := strings.Cut(choice, "|"); filepath.Base(p) != "doc.pdf" || read(p) != "%PDF-1.4" || title != "Choose an App to Open “doc.pdf”" {
+		t.Fatalf("chose for %q", choice)
+	}
+	if opens != 1 {
+		t.Fatal("the default app opened it too")
+	}
+
+	// Only the edited conf.ini copy needs approval before uploading.
+	write(t, local, "a=222\n")
+	if pending := fc.fs.extUnsynced(); len(pending) != 1 || pending[0].local != local {
+		t.Fatal("the new save was absent from the close check")
+	}
 	if read(file) != "a=1\n" {
 		t.Fatalf("uploaded %q", read(file))
 	}
-
-	// A document asks how to open it; its default app, or one chosen.
-	mustClick(t, tt, "doc.pdf")
-	mustClick(t, tt, "doc.pdf")
-	waitFor(t, tt, "open with", func() bool { return tt.HasText("Open “doc.pdf”") })
-	mustClick(t, tt, "Choose App…")
-	waitFor(t, tt, "chosen", func() bool { return count(&chosen) == 1 })
-	if p, title, _ := strings.Cut(chosen[0], "|"); filepath.Base(p) != "doc.pdf" || read(p) != "%PDF-1.4" || title != "Choose an App to Open “doc.pdf”" {
-		t.Fatalf("chose for %q", chosen[0])
+	// Return the local copy to its original contents before closing.
+	write(t, local, "a=1\n")
+	ed := byCopy()
+	if ed == nil {
+		t.Fatal("the session disappeared")
 	}
-	if count(&opened) != 1 {
-		t.Fatal("the default app opened it too")
+	sample, err := readExternalCopy(local, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	a.externalPolled(fc, extPoll{ed: ed, epoch: ed.epoch}, time.Now(), sample, nil)
 
 	// Closing the pane deletes the copies.
 	a.CloseSession(fc.id)

@@ -4,6 +4,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -181,15 +182,29 @@ func TestReturnToFolderAfterReconnect(t *testing.T) {
 	waitFor(t, tt, "the folder reported", func() bool { return cn.cwd == "/srv/it's here" })
 	const typed = `you said: cd '/srv/it'\''s here'`
 	time.Sleep(dirQuietForTest)
-	tt.Frame()
+	frame(tt)
 	if strings.Contains(cn.s.Term.ScreenText(), "you said: cd") {
 		t.Fatal("a cd typed at the first connect")
 	}
 
 	reconnect := func(n int) {
 		t.Helper()
+		dropped := time.Now()
 		srv.Drop()
-		waitFor(t, tt, "reconnected", func() bool {
+		var retry session.Status
+		waitFor(t, tt, "automatic retry scheduled", func() bool {
+			retry = cn.s.Status()
+			return retry.State == session.Reconnecting
+		})
+		// Each short session adds one retry. The schedule was set
+		// between the drop and our observation, even on a busy runner.
+		attempt := n - 1
+		delay := time.Second << (attempt - 1)
+		if retry.Attempt != attempt || retry.Retry.Before(dropped.Add(delay)) || retry.Retry.After(time.Now().Add(delay)) {
+			t.Fatalf("retry %d scheduled %v after drop, want retry %d with %v backoff", retry.Attempt, retry.Retry.Sub(dropped), attempt, delay)
+		}
+		// Give the connection itself five seconds after the backoff.
+		waitForIn(t, tt, time.Until(retry.Retry)+5*time.Second, "reconnected", func() bool {
 			st := cn.s.Status()
 			return st.State == session.Connected && st.Connects == n
 		})
@@ -201,7 +216,7 @@ func TestReturnToFolderAfterReconnect(t *testing.T) {
 	noCd := func(why string) {
 		t.Helper()
 		time.Sleep(dirQuietForTest)
-		tt.Frame()
+		frame(tt)
 		if n := cds(); n != 1 {
 			t.Fatalf("%s: %d cds typed:\n%s", why, n, cn.s.Term.ScreenText())
 		}
@@ -226,5 +241,50 @@ func TestReturnToFolderAfterReconnect(t *testing.T) {
 	defer x.mu.Unlock()
 	if x.asked != 3 {
 		t.Errorf("the server was asked %d times, want once a reconnect while on", x.asked)
+	}
+}
+
+// TestReturnToFolderProbed: a shell that does not report its folder, with
+// no Files pane following it, is still taken back to it after a
+// reconnect: its folder is read from the server, and read only while the
+// setting is on.
+func TestReturnToFolderProbed(t *testing.T) {
+	x := &returnExec{shell: "/bin/bash", home: "/home/demo"}
+	var reads atomic.Int32
+	srv := startMetricSrv(t, func(ch ssh.Channel, cmd string) int {
+		if strings.HasPrefix(cmd, "sh -c ") && strings.Contains(cmd, session.TagEnv) {
+			reads.Add(1)
+			io.WriteString(ch, "/srv/tool\n")
+			return 0
+		}
+		return x.run(ch, cmd)
+	})
+	a, tt := newTestApp(t)
+	cn := connected(t, a, tt, srv)
+	waitFor(t, tt, "the folder read", func() bool {
+		tt.Advance(probeEvery)
+		return cn.cwd == "/srv/tool"
+	})
+	srv.Drop()
+	waitFor(t, tt, "reconnected", func() bool {
+		st := cn.s.Status()
+		return st.State == session.Connected && st.Connects == 2
+	})
+	waitFor(t, tt, "the cd back", func() bool { return strings.Contains(cn.s.Term.ScreenText(), "you said: cd '/srv/tool'") })
+
+	s := a.Settings()
+	s.ReturnToFolder = false
+	if err := a.ApplySettings(s); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "no read running", func() bool { return cn.probe != probeRunning })
+	before := reads.Load()
+	for range 3 {
+		tt.Advance(probeQuiet)
+		time.Sleep(20 * time.Millisecond)
+		frame(tt)
+	}
+	if n := reads.Load() - before; n != 0 {
+		t.Errorf("%d reads with the setting off", n)
 	}
 }

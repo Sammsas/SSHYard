@@ -24,6 +24,9 @@ type ToolView struct {
 	Status     string
 	Paths      []string
 	Raw        string
+	Command    string
+	Dir        string
+	Output     string
 	Diff       string
 	TerminalID string
 }
@@ -37,9 +40,10 @@ func (v ToolView) Local() bool {
 }
 
 // Update is one session event the UI can show. Kind is message, thought,
-// tool, plan, mode, config, warning, notice or error. Unknown agent events
-// are dropped. A notice's Text is a policy.AuditNotice code.
-// A config update carries the agent's selectors as they are now.
+// tool, plan, mode, config, usage, warning, notice or error. Unknown agent
+// events are dropped. A notice's Text is a policy.AuditNotice code.
+// A config update carries the agent's selectors as they are now; a usage
+// update carries the tokens in context (Used) and the window size (Size).
 type Update struct {
 	Kind    string
 	Text    string
@@ -47,6 +51,8 @@ type Update struct {
 	Plan    []PlanLine
 	Mode    string
 	Options []Option
+	Used    int
+	Size    int
 }
 
 // decodeUpdate handles a session update only when the variant's
@@ -68,6 +74,8 @@ func decodeUpdate(u sdk.SessionUpdate) (Update, bool) {
 		return Update{Kind: "mode", Mode: string(u.CurrentModeUpdate.CurrentModeId)}, true
 	case u.ConfigOptionUpdate != nil && u.ConfigOptionUpdate.SessionUpdate == "config_option_update":
 		return Update{Kind: "config", Options: options(u.ConfigOptionUpdate.ConfigOptions)}, true
+	case u.UsageUpdate != nil && u.UsageUpdate.SessionUpdate == "usage_update":
+		return Update{Kind: "usage", Used: u.UsageUpdate.Used, Size: u.UsageUpdate.Size}, true
 	case u.AvailableCommandsUpdate != nil && u.AvailableCommandsUpdate.SessionUpdate == "available_commands_update":
 		return Update{}, false
 	default:
@@ -102,7 +110,9 @@ func toolFromCall(c *sdk.SessionUpdateToolCall) *ToolView {
 		Paths:  locationPaths(c.Locations),
 		Raw:    rawJSON(c.RawInput),
 	}
+	v.readInput(c.RawInput)
 	v.Diff, v.TerminalID = toolContent(c.Content)
+	v.Output = toolResultText(c.Content, c.RawOutput)
 	return v
 }
 
@@ -117,8 +127,66 @@ func toolFromUpdate(c *sdk.SessionToolCallUpdate) *ToolView {
 	if c.Status != nil {
 		v.Status = string(*c.Status)
 	}
+	v.readInput(c.RawInput)
 	v.Diff, v.TerminalID = toolContent(c.Content)
+	v.Output = toolResultText(c.Content, c.RawOutput)
 	return v
+}
+
+// readInput extracts display data only; permission grading uses actionFrom.
+func (v *ToolView) readInput(input any) {
+	raw, _ := input.(map[string]any)
+	if args, ok := raw["arguments"].(map[string]any); ok {
+		raw = args
+	}
+	v.Command = commandOf(raw)
+	v.Dir = firstString(raw, "cwd", "dir")
+	if len(v.Paths) == 0 {
+		if p := firstString(raw, "path", "file"); p != "" {
+			v.Paths = []string{p}
+		}
+	}
+}
+
+func toolResultText(content []sdk.ToolCallContent, raw any) string {
+	var parts []string
+	for _, c := range content {
+		if c.Content != nil {
+			if text := blockText(c.Content.Content); text != "" {
+				parts = append(parts, text)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		parts = append(parts, rawToolResultText(raw))
+	}
+	return clip(strings.Join(parts, "\n"), 1<<20)
+}
+
+// Agents report MCP text as a result/error envelope, a CallToolResult, or
+// its content array. Read only those display fields, never arbitrary metadata.
+func rawToolResultText(raw any) string {
+	var parts []string
+	switch out := raw.(type) {
+	case string:
+		return out
+	case []any:
+		for _, block := range out {
+			if text := rawToolResultText(block); text != "" {
+				parts = append(parts, text)
+			}
+		}
+	case map[string]any:
+		for _, key := range []string{"result", "content", "error"} {
+			if text := rawToolResultText(out[key]); text != "" {
+				parts = append(parts, text)
+			}
+		}
+		if len(parts) == 0 {
+			return firstString(out, "text", "message", "output")
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 func locationPaths(locs []sdk.ToolCallLocation) []string {

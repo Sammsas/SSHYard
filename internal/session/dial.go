@@ -54,6 +54,9 @@ type Credentials struct {
 	Skip []string
 	// OnKey hears the KeyID of the TryAgent or local key that logged in.
 	OnKey func(id string)
+	// OTPSecret, when set, is the decoded TOTP secret (RFC 6238) used to
+	// automatically answer matching OTP keyboard-interactive prompts.
+	OTPSecret []byte
 	// PasswordPrompt says the caller asks for a missing or refused
 	// password itself and connects again with it, as it does whenever
 	// Password is set: a keyboard-interactive round asking only for a
@@ -86,6 +89,13 @@ var ErrNoBanner = errors.New("session: the server sent no SSH greeting")
 // the shell within shellWait: it left a request unanswered.
 var ErrNoShell = errors.New("session: the server did not start the shell")
 
+// negotiationError hides the peer's algorithm lists from error text
+// while keeping the full handshake error available through errors.As.
+type negotiationError struct{ err error }
+
+func (*negotiationError) Error() string   { return "session: SSH algorithm negotiation failed" }
+func (e *negotiationError) Unwrap() error { return e.err }
+
 // Config is how to connect to a host.
 type Config struct {
 	Addr string // host:port
@@ -98,13 +108,18 @@ type Config struct {
 	HostKey ssh.HostKeyCallback
 	// Dial dials the TCP connection; nil is net.Dialer.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
-	// Timeout bounds dialing and the SSH handshake; 0 is 15 seconds.
+	// Timeout bounds dialing and the SSH handshake of the host; 0 is
+	// DefaultTimeout. Each jump host has its own (Hop.Timeout).
 	Timeout time.Duration
 	// Pool, when set, shares the connection under Key with the other
 	// sessions of the pool on the same Key: they open their own channel
 	// (a shell, SFTP) on one authenticated connection.
 	Pool *Pool
 	Key  string
+	// AgentSocket is this dial's local SSH agent socket for all hops.
+	// Sessions refresh it together with Key before each (re)connect.
+	AgentSocket  string
+	RefreshAgent func() (key, socket string)
 	// Name names the host in progress reports; ID identifies it in a
 	// HopError.
 	Name, ID string
@@ -114,6 +129,9 @@ type Config struct {
 	Proxy *netproxy.Dialer
 	// Progress, when set, hears the name of each hop as it is dialed.
 	Progress func(hop string)
+	// PreConnect, when set, runs before the first hop is dialed, each
+	// time the host is: its error fails the dial (a PreConnectError).
+	PreConnect func(ctx context.Context) error
 	// Ask, when set, asks the user the keyboard-interactive questions of
 	// any hop the saved password does not answer (a one-time password,
 	// a verification code); nil fails such a login with
@@ -121,34 +139,55 @@ type Config struct {
 	Ask Ask
 }
 
-func (c Config) timeout() time.Duration {
-	if c.Timeout > 0 {
-		return c.Timeout
+// DefaultTimeout is how long dialing a hop and its SSH handshake may take
+// when its host sets no timeout of its own.
+const DefaultTimeout = 15 * time.Second
+
+func (c Config) timeout() time.Duration { return orDefault(c.Timeout) }
+
+func orDefault(d time.Duration) time.Duration {
+	if d > 0 {
+		return d
 	}
-	return 15 * time.Second
+	return DefaultTimeout
 }
 
 // authMethods are how cr logs in, answering keyboard-interactive
-// questions with kbd, the agent's connection to close once it did, and
-// the keys offered with TryAgent and LocalKeys, nil for none.
-func authMethods(cr Credentials, kbd ssh.KeyboardInteractiveChallenge) ([]ssh.AuthMethod, io.Closer, *keyOffer, error) {
+// questions with kbd, the agent's connection to close once it did (or
+// once ctx is), and the keys offered with TryAgent and LocalKeys, nil
+// for none. tr hears the methods and the keys offered, and which key
+// signs.
+func (cfg *Config) authMethods(ctx context.Context, cr Credentials, kbd ssh.KeyboardInteractiveChallenge, tr *authTrace) ([]ssh.AuthMethod, io.Closer, *keyOffer, error) {
 	var ms []ssh.AuthMethod
+	var names []string
 	var closer io.Closer
 	var offer *keyOffer
 	if cr.Agent {
-		signers, c, err := agentSigners()
+		signers, c, err := agentSigners(ctx, cfg.AgentSocket)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		ms, closer = append(ms, ssh.PublicKeys(signers...)), c
+		ms, closer = append(ms, ssh.PublicKeys(tr.signers("agent", signers)...)), c
+		names = append(names, "publickey")
 	} else if cr.TryAgent || len(cr.LocalKeys) > 0 {
 		var signers []ssh.Signer
+		var err error
 		if cr.TryAgent {
-			// No agent, or none that answers, is no error here.
-			signers, closer, _ = agentSigners()
+			signers, closer, err = agentSigners(ctx, cfg.AgentSocket)
 		}
-		if offer = offerKeys(cr, signers); len(offer.signers) > 0 {
-			ms = append(ms, ssh.PublicKeys(offer.signers...))
+		offer = offerKeys(cr, signers)
+		// Auto tolerates an absent default agent and an empty keyring.
+		// A broken override never selects another agent. Independent
+		// key files can still sign; record the problem in the login trace.
+		if err != nil && err != ErrAgentUnavailable && !errors.Is(err, ErrAgentEmpty) {
+			if !errors.Is(err, ErrAgentSocketUnavailable) || len(offer.signers) == 0 {
+				return nil, nil, nil, err
+			}
+			tr.add("configured SSH agent unavailable; trying local key files")
+		}
+		if len(offer.signers) > 0 {
+			ms = append(ms, ssh.PublicKeys(tr.signers("agent or this computer's key file", offer.signers)...))
+			names = append(names, "publickey")
 		} else {
 			offer = nil
 		}
@@ -186,23 +225,28 @@ func authMethods(cr Credentials, kbd ssh.KeyboardInteractiveChallenge) ([]ssh.Au
 			}
 			signers = []ssh.Signer{cs, signer}
 		}
-		ms = append(ms, ssh.PublicKeys(signers...))
+		ms = append(ms, ssh.PublicKeys(tr.signers("the host's private key", signers)...))
+		names = append(names, "publickey")
 	}
 	if cr.Password != "" {
 		ms = append(ms, ssh.Password(cr.Password))
+		names = append(names, "password")
 	} else if cr.None {
 		// x/crypto tries "none" first on its own.
 		ms = append(ms, ssh.Password(""))
+		names = append(names, "password")
 	}
 	// Last, as the one that may ask the user: after a key, or along with
 	// one, the server may want a one-time password too.
 	if len(ms) > 0 && kbd != nil {
 		ms = append(ms, ssh.KeyboardInteractive(kbd))
+		names = append(names, "keyboard-interactive")
 	}
 	if len(ms) == 0 {
 		closeAgent(closer)
 		return nil, nil, nil, ErrNoCredentials
 	}
+	tr.methods(names)
 	return ms, closer, offer, nil
 }
 
@@ -223,6 +267,9 @@ type Hop struct {
 	HostKey     ssh.HostKeyCallback
 	// ID identifies the hop's host to the caller, in a HopError.
 	ID string
+	// Timeout bounds dialing the hop and its SSH handshake; 0 is
+	// DefaultTimeout.
+	Timeout time.Duration
 }
 
 // HopError is a failure at one hop of a jump chain: Index 0 is the first
@@ -245,7 +292,13 @@ func (e *HopError) Unwrap() error { return e.Err }
 // key and logs in with its own credentials. Closing the client returned
 // closes the hops under it; losing one loses it.
 func Dial(ctx context.Context, cfg Config) (*ssh.Client, error) {
-	hops := append(slices.Clone(cfg.Jumps), Hop{Name: cfg.Name, Addr: cfg.Addr, User: cfg.User, Credentials: cfg.Credentials, HostKey: cfg.HostKey, ID: cfg.ID})
+	if cfg.PreConnect != nil {
+		if err := cfg.PreConnect(ctx); err != nil {
+			return nil, err
+		}
+	}
+	hops := append(slices.Clone(cfg.Jumps), Hop{Name: cfg.Name, Addr: cfg.Addr, User: cfg.User, Credentials: cfg.Credentials, HostKey: cfg.HostKey, ID: cfg.ID, Timeout: cfg.Timeout})
+	tr := newAuthTrace()
 	var under []*ssh.Client
 	closeUnder := func() {
 		for i := len(under) - 1; i >= 0; i-- {
@@ -267,13 +320,14 @@ func Dial(ctx context.Context, cfg Config) (*ssh.Client, error) {
 		default:
 			dial = cfg.Dial
 		}
-		c, err := dialHop(ctx, hop, dial, cfg.timeout(), cfg.Ask)
+		tr.hop(i, len(hops), i < len(cfg.Jumps))
+		c, err := cfg.dialHop(ctx, hop, dial, tr)
 		if err != nil {
 			closeUnder()
 			if len(cfg.Jumps) > 0 {
 				err = &HopError{Index: i, ID: hop.ID, Name: hop.Name, Jump: i < len(cfg.Jumps), Err: err}
 			}
-			return nil, err
+			return nil, tr.attach(err)
 		}
 		under = append(under, c)
 	}
@@ -289,8 +343,9 @@ func Dial(ctx context.Context, cfg Config) (*ssh.Client, error) {
 }
 
 // dialHop connects and logs in to one hop, asking the user with ask the
-// questions the saved password does not answer.
-func dialHop(ctx context.Context, hop Hop, dial func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration, ask Ask) (*ssh.Client, error) {
+// questions the saved password does not answer; tr records the login.
+func (cfg *Config) dialHop(ctx context.Context, hop Hop, dial func(ctx context.Context, network, addr string) (net.Conn, error), tr *authTrace) (*ssh.Client, error) {
+	timeout := orDefault(hop.Timeout)
 	if hop.HostKey == nil {
 		return nil, errors.New("session: no host key callback")
 	}
@@ -305,8 +360,16 @@ func dialHop(ctx context.Context, hop Hop, dial func(ctx context.Context, networ
 	if cr.User != "" {
 		user = cr.User
 	}
-	kbd := &responder{password: cr.Password, declinePassword: cr.Password != "" || cr.PasswordPrompt, ask: ask, hop: hop.Name, user: user}
-	methods, closer, offer, err := authMethods(cr, kbd.answer)
+	kbd := &responder{
+		password:        cr.Password,
+		otpSecret:       cr.OTPSecret,
+		declinePassword: cr.Password != "" || cr.PasswordPrompt,
+		ask:             cfg.Ask,
+		hop:             hop.Name,
+		user:            user,
+		trace:           tr,
+	}
+	methods, closer, offer, err := cfg.authMethods(ctx, cr, kbd.answer, tr)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +381,8 @@ func dialHop(ctx context.Context, hop Hop, dial func(ctx context.Context, networ
 	}
 	// authMethods puts keyboard-interactive last.
 	var unlisted bool
-	next := unlistedKbd(methods[len(methods)-1], cr.Password != "", &unlisted)
+	last := methods[len(methods)-1]
+	next := tr.callback(kbd.retrying(last, unlistedKbd(last, cr.Password != "", &unlisted)))
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -347,6 +411,7 @@ func dialHop(ctx context.Context, hop Hop, dial func(ctx context.Context, networ
 		User:            user,
 		Auth:            methods,
 		AuthCallback:    next,
+		BannerCallback:  tr.banner,
 		HostKeyCallback: hop.HostKey,
 		Timeout:         timeout,
 		ClientVersion:   "SSH-2.0-SSHYard",
@@ -355,6 +420,11 @@ func dialHop(ctx context.Context, hop Hop, dial func(ctx context.Context, networ
 		conn.Close()
 		if err == nil {
 			err = ctx.Err()
+		}
+		// The peer's algorithm names can contain text that looks like
+		// an authentication failure. Match the typed error first.
+		if errors.As(err, new(*ssh.AlgorithmNegotiationError)) {
+			return nil, &negotiationError{err}
 		}
 		var ne net.Error
 		timedOut := ctx.Err() != nil || errors.As(err, &ne) && ne.Timeout()
@@ -496,6 +566,11 @@ const (
 	// were not answered: canceled, or no one to ask
 	// (ErrChallengeCanceled, ErrChallengeUnattended).
 	KindChallenge
+	// KindPreConnect: the host's pre-connect command failed, or could
+	// not be read (PreConnectError, ErrPreConnectRead).
+	KindPreConnect
+	// KindNegotiation: no common algorithm during the SSH handshake.
+	KindNegotiation
 	KindOther
 )
 
@@ -513,10 +588,14 @@ func Classify(err error) Kind {
 		return KindHostChanged
 	case errors.Is(err, ErrChallengeCanceled), errors.Is(err, ErrChallengeUnattended):
 		return KindChallenge
+	case errors.As(err, new(*PreConnectError)), errors.Is(err, ErrPreConnectRead):
+		return KindPreConnect
 	case errors.Is(err, netproxy.ErrAuth):
 		return KindProxyAuth
 	case errors.As(err, new(*netproxy.Error)), errors.As(err, new(*netproxy.RefusedError)):
 		return KindProxy
+	case errors.As(err, new(*ssh.AlgorithmNegotiationError)):
+		return KindNegotiation
 	case errors.As(err, new(*LocalKeyError)):
 		return KindLocalKey
 	case errors.As(err, new(*KeysRefusedError)):
@@ -548,5 +627,5 @@ func Classify(err error) Kind {
 // Retryable reports whether reconnecting automatically may help: not when
 // the user has to do something first.
 func (k Kind) Retryable() bool {
-	return k == KindNetwork || k == KindTimeout || k == KindNoBanner || k == KindNoShell || k == KindProxy || k == KindOther
+	return k == KindNetwork || k == KindTimeout || k == KindNoBanner || k == KindNoShell || k == KindProxy || k == KindPreConnect || k == KindOther
 }

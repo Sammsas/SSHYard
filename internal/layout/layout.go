@@ -1,9 +1,9 @@
 // Package layout keeps SSHYard's workspace: tabs, each a tree of split
 // panes, each pane showing one item. An item is of a kind: a terminal
 // session, a files (SFTP) browser, an editor of a remote file, an AI
-// assistant, or a tool on the sessions (the broadcast, the session logs,
+// assistant, a remote desktop, or a tool on the sessions (the broadcast, the session logs,
 // the snippets, the command history, the system monitor, the process
-// usage, the host's details, Docker, tmux). All are panes alike, so any of them can sit in any split
+// usage, the host's details, Docker, tmux, system services). All are panes alike, so any of them can sit in any split
 // cell, be dragged onto another pane's edge, be focused and closed. An
 // item lives in exactly one pane; moving it (by drag and drop) takes it
 // out of its old pane. Item IDs are unique across kinds.
@@ -25,7 +25,7 @@ const (
 	AI
 	// Broadcast sends a command to several terminals; Logs keeps their
 	// session logs; Snippets and History send saved and past commands to
-	// the focused terminal; Monitor, Usage, HostInfo, Docker and Tmux show
+	// the focused terminal; Monitor, Usage, HostInfo, Docker, Tmux and Services show
 	// and work on the focused session's host. None is bound to a host.
 	Broadcast
 	Logs
@@ -36,6 +36,11 @@ const (
 	HostInfo
 	Docker
 	Tmux
+	// Desktop is a remote desktop (RDP) session, the one pane an RDP host
+	// opens.
+	Desktop
+	// Services manages systemd units on the focused SSH host.
+	Services
 )
 
 func (k Kind) String() string {
@@ -64,6 +69,10 @@ func (k Kind) String() string {
 		return "docker"
 	case Tmux:
 		return "tmux"
+	case Desktop:
+		return "desktop"
+	case Services:
+		return "services"
 	}
 	return "terminal"
 }
@@ -192,17 +201,34 @@ func parent(root, n *Node) *Node {
 	return parent(root.B, n)
 }
 
-// Workspace is the set of tabs.
+// Workspace is the set of tabs of one window. Workspaces made with
+// Sibling share their IDs, so a tab or a pane moves from one to another
+// (TakeTab, AdoptTab, Take) without clashing with the IDs there.
 type Workspace struct {
 	Tabs   []*Tab
 	Active int // index into Tabs, -1 when empty
-	next   int
+	next   *int
 }
 
 // New makes an empty workspace.
-func New() *Workspace { return &Workspace{Active: -1} }
+func New() *Workspace { return &Workspace{Active: -1, next: new(int)} }
 
-func (w *Workspace) id() int { w.next++; return w.next }
+// Sibling makes an empty workspace whose IDs never clash with w's, for
+// another window.
+func (w *Workspace) Sibling() *Workspace {
+	if w.next == nil {
+		w.next = new(int)
+	}
+	return &Workspace{Active: -1, next: w.next}
+}
+
+func (w *Workspace) id() int {
+	if w.next == nil {
+		w.next = new(int)
+	}
+	*w.next++
+	return *w.next
+}
 
 // FreshID is a new id for a node a caller builds itself (layout restore).
 func (w *Workspace) FreshID() int { return w.id() }
@@ -440,15 +466,45 @@ func (w *Workspace) TabOf(pane int) *Tab {
 	return nil
 }
 
-// Detach moves an item out to a tab of its own.
+// Detach moves an item out to a tab of its own, just after the tab it
+// leaves, and shows it.
 func (w *Workspace) Detach(id int) bool {
 	t, p := w.Locate(id)
 	if t == nil || t.Root == p {
 		return false
 	}
-	item := p.Item
 	w.remove(t, p)
-	w.Open(item)
+	i := slices.Index(w.Tabs, t) + 1
+	w.Tabs = slices.Insert(w.Tabs, i, &Tab{ID: w.id(), Root: p, Focus: p.ID})
+	w.Active = i
+	return true
+}
+
+// Ungroup splits the tab of ID tabID into a tab for each of its panes, in
+// reading order: the first keeps the tab, with its name and color, and the
+// others follow it. The tab of the pane that was focused is shown. It
+// reports whether the tab had more than one pane.
+func (w *Workspace) Ungroup(tabID int) bool {
+	i := slices.IndexFunc(w.Tabs, func(t *Tab) bool { return t.ID == tabID })
+	if i < 0 {
+		return false
+	}
+	t := w.Tabs[i]
+	panes := t.Panes()
+	if len(panes) < 2 {
+		return false
+	}
+	focus := t.Focus
+	t.Root, t.Focus = panes[0], panes[0].ID
+	w.Active = i
+	var rest []*Tab
+	for j, p := range panes[1:] {
+		rest = append(rest, &Tab{ID: w.id(), Root: p, Focus: p.ID})
+		if p.ID == focus {
+			w.Active = i + 1 + j
+		}
+	}
+	w.Tabs = slices.Insert(w.Tabs, i+1, rest...)
 	return true
 }
 
@@ -478,4 +534,39 @@ func (w *Workspace) Place(item Item, targetPane int, edge Edge) bool {
 		return true
 	}
 	return false
+}
+
+// TakeTab takes the tab of ID tabID out of the workspace, its items
+// still in it, for AdoptTab on a Sibling; nil when there is none.
+func (w *Workspace) TakeTab(tabID int) *Tab {
+	for _, t := range w.Tabs {
+		if t.ID == tabID {
+			w.remove(t, t.Root)
+			return t
+		}
+	}
+	return nil
+}
+
+// AdoptTab adds a tab taken from a Sibling (TakeTab) at the end, and shows
+// it. A tab that is already here, or holds no pane, is left.
+func (w *Workspace) AdoptTab(t *Tab) bool {
+	if t == nil || t.Root == nil || slices.Contains(w.Tabs, t) {
+		return false
+	}
+	w.Tabs = append(w.Tabs, t)
+	w.Active = len(w.Tabs) - 1
+	return true
+}
+
+// Take takes the pane showing the item with ID id out of its tab, as
+// Close does, and returns the item, to Open or Place it on a Sibling.
+func (w *Workspace) Take(id int) (Item, bool) {
+	t, p := w.Locate(id)
+	if t == nil {
+		return Item{}, false
+	}
+	item := p.Item
+	w.remove(t, p)
+	return item, true
 }

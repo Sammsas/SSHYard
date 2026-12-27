@@ -155,6 +155,31 @@ func TestParseCPUPct(t *testing.T) {
 	}
 }
 
+func TestParseCPUCount(t *testing.T) {
+	const core = "core 1 0 0 1 0 0 0 0\n"
+	for _, tt := range []struct {
+		name, lines     string
+		sample, reading int
+	}{
+		{"reported", "cpus 96\n" + core, 96, 96},
+		{"old frame", core + core, 0, 2},
+		{"more core rows", "cpus 1\n" + core + core, 1, 2},
+		{"invalid", "cpus -1\ncpus 0\ncpus 1 2\ncpus x\n", 0, 0},
+		{"bounded", "cpus 65537\n", 1 << 16, 1 << 16},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := ParseFrame("os linux\nload 1 2 3\n" + tt.lines)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := Delta(Sample{}, s, 0)
+			if s.CPUCount != tt.sample || r.CPUCount != tt.reading || !r.LoadOK {
+				t.Fatalf("CPU counts sample %d, reading %d, load %v", s.CPUCount, r.CPUCount, r.LoadOK)
+			}
+		})
+	}
+}
+
 func TestParseOSOnlyFrame(t *testing.T) {
 	s, err := ParseFrame("os linux\r\n")
 	if err != nil {
@@ -186,7 +211,7 @@ func TestParseTruncatedFrame(t *testing.T) {
 	}
 
 	var big Decoder
-	_, err = big.Write([]byte("<<<SSHYARD\n" + strings.Repeat("a", 5000)))
+	_, err = big.Write([]byte("<<<SSHYARD\n" + strings.Repeat("a", maxFrame+1)))
 	if !errors.Is(err, ErrTruncated) {
 		t.Fatalf("%v", err)
 	}
@@ -820,6 +845,55 @@ func TestMetricsDefaultIntervalReady(t *testing.T) {
 	}
 }
 
+func TestMetricsScriptCPUCountBeyondCoreRows(t *testing.T) {
+	sh := skipNoSh(t)
+	at := strings.LastIndex(metricsScript, "\nprobe_os\nwhile :; do")
+	if at < 0 {
+		t.Fatal("script entry point not found")
+	}
+	// More CPUs than the 512 rows a frame keeps, with counters as long
+	// as a busy host's after years up, so the frame is as big as it gets.
+	const cpus, rows = 600, 512
+	const ticks = " 1234567890 12345678 123456789 98765432109 1234567 123456 1234567 12345\n"
+	stat := filepath.Join(t.TempDir(), "stat")
+	var statLines strings.Builder
+	statLines.WriteString("cpu" + ticks)
+	for i := range cpus {
+		statLines.WriteString("cpu" + strconv.Itoa(i) + ticks)
+	}
+	if err := os.WriteFile(stat, []byte(statLines.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ name, script string }{
+		{"linux", strings.ReplaceAll(metricsScript[:at], "/proc/stat", shellQuote(stat)) + "\nread_stat\n"},
+		{"bsd", metricsScript[:at] + `
+sysctl() {
+  case $2 in
+    kern.cp_time) printf '960 0 0 960 0\n' ;;
+    kern.cp_times) printf '%s\n' '` + strings.Repeat("1234567890 12345678 123456789 1234567 98765432109 ", cpus) + `' ;;
+  esac
+}
+read_cpu_bsd
+`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := exec.Command(sh, "-c", tt.script+"printf '%s' \"$body\"\n", "_", "10", "").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var d Decoder
+			got, err := d.Write([]byte("<<<SSHYARD\n" + string(out) + ">>>\n"))
+			if err != nil || len(got) != 1 {
+				t.Fatalf("%d samples, err %v", len(got), err)
+			}
+			s := got[0]
+			if s.CPUCount != cpus || len(s.Cores) != rows {
+				t.Fatalf("logical CPUs %d, per-core rows %d", s.CPUCount, len(s.Cores))
+			}
+		})
+	}
+}
+
 func TestMetricsScriptDarwinCPU(t *testing.T) {
 	sh := skipNoSh(t)
 	dir := t.TempDir()
@@ -895,6 +969,9 @@ func TestMetricsScriptDarwinCPU(t *testing.T) {
 	r := Delta(Sample{}, s, 0)
 	if !r.CPUOK || r.CPU != 11 {
 		t.Fatalf("reading %+v", r.CPU)
+	}
+	if s.CPUCount != 4 || r.CPUCount != 4 {
+		t.Fatalf("CPU counts sample %d, reading %d", s.CPUCount, r.CPUCount)
 	}
 	if !s.MemOK || s.MemTotal != 8388608 || s.MemAvail != 8348608 || s.SwapTotal != 2097152 || s.SwapFree != 1572864 {
 		t.Fatalf("mem total %d avail %d swap %d free %d", s.MemTotal, s.MemAvail, s.SwapTotal, s.SwapFree)
@@ -1089,8 +1166,8 @@ func TestMetricsScriptLiveSample(t *testing.T) {
 		}
 	}
 	if runtime.GOOS == "darwin" {
-		if last.OS != "darwin" || !r.CPUOK || !last.MemOK || !last.LoadOK || !root {
-			t.Fatalf("darwin os %s cpu %v mem %v load %v disk %v", last.OS, r.CPUOK, last.MemOK, last.LoadOK, root)
+		if last.OS != "darwin" || !r.CPUOK || r.CPUCount == 0 || !last.MemOK || !last.LoadOK || !root {
+			t.Fatalf("darwin os %s cpu %v logical CPUs %d mem %v load %v disk %v", last.OS, r.CPUOK, r.CPUCount, last.MemOK, last.LoadOK, root)
 		}
 		return
 	}
@@ -1260,6 +1337,84 @@ func TestCollectorExecRefused(t *testing.T) {
 	_, reason := c.View()
 	if strings.Contains(reason, "sh") {
 		t.Fatalf("reason leaked the command: %s", reason)
+	}
+	if d := c.Detail(); d != (FailDetail{}) {
+		t.Fatalf("a refused exec request has no detail of the server's own, got %+v", d)
+	}
+}
+
+func TestDecoderBadLine(t *testing.T) {
+	var d Decoder
+	if _, err := d.Write([]byte("Welcome to box\n<<<SSHYARD\nos linux\n>>>\n")); err != ErrGarbage {
+		t.Fatalf("err %v", err)
+	}
+	if d.Bad() != "Welcome to box" {
+		t.Fatalf("bad %q", d.Bad())
+	}
+	var f Decoder
+	if _, err := f.Write([]byte(".\n<<<SSHYARD\nos linux\ncpu 1 2 3\nmem 1 1 0 0\n>>>\n")); err != ErrGarbage {
+		t.Fatalf("err %v", err)
+	}
+	if f.Bad() != "cpu 1 2 3" {
+		t.Fatalf("bad %q", f.Bad())
+	}
+	var ok Decoder
+	if _, err := ok.Write([]byte(twoFrames())); err != nil || ok.Bad() != "" {
+		t.Fatalf("err %v bad %q", err, ok.Bad())
+	}
+}
+
+func TestCollectorFailureDetail(t *testing.T) {
+	srv := server(t)
+	srv.Exec = func(ch ssh.Channel, cmd string) int {
+		ch.Write([]byte("hello \x1b[31mfrom\x1b[0m bashrc\n"))
+		io.Copy(io.Discard, ch)
+		return 0
+	}
+	c := NewCollector()
+	defer c.Stop()
+	if d := c.Detail(); d != (FailDetail{}) {
+		t.Fatalf("detail before a failure %+v", d)
+	}
+	c.Start(dialClient(t, srv), 2, "")
+	waitFor(t, "parse failure", func() bool {
+		_, reason := c.View()
+		return reason == ReasonParse
+	})
+	if d := c.Detail(); d.Line != "hello [31mfrom[0m bashrc" || d.HasExit || d.Server != "" {
+		t.Fatalf("detail %+v", d)
+	}
+	c.Retry()
+	if d := c.Detail(); d != (FailDetail{}) {
+		t.Fatalf("Retry kept the detail %+v", d)
+	}
+
+	srv.Exec = func(ch ssh.Channel, cmd string) int {
+		io.Copy(io.Discard, ch)
+		return 127
+	}
+	c.Start(dialClient(t, srv), 2, "")
+	waitFor(t, "shell", func() bool {
+		_, reason := c.View()
+		return reason == ReasonShell
+	})
+	if d := c.Detail(); !d.HasExit || d.Exit != 127 || d.Line != "" {
+		t.Fatalf("detail %+v", d)
+	}
+}
+
+func TestExecReasonDetail(t *testing.T) {
+	reason, d := execReason(&ssh.OpenChannelError{Reason: ssh.Prohibited, Message: "open failed"})
+	if reason != ReasonExec || d.Server != "administratively prohibited (open failed)" {
+		t.Fatalf("reason %q detail %+v", reason, d)
+	}
+	reason, d = execReason(errors.New("ssh: command sh -s -- 2 '' failed"))
+	if reason != ReasonExec || d != (FailDetail{}) {
+		t.Fatalf("reason %q detail %+v", reason, d)
+	}
+	reason, d = execReason(nil)
+	if reason != ReasonParse || d != (FailDetail{}) {
+		t.Fatalf("reason %q detail %+v", reason, d)
 	}
 }
 

@@ -3,7 +3,9 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"reflect"
 	"strconv"
@@ -18,6 +20,7 @@ import (
 	"github.com/Licoy/sshyard/internal/ai/llm"
 	"github.com/Licoy/sshyard/internal/ai/policy"
 	"github.com/Licoy/sshyard/internal/ai/remote"
+	"github.com/Licoy/sshyard/internal/applog"
 	"github.com/Licoy/sshyard/internal/keychain"
 	"github.com/Licoy/sshyard/internal/layout"
 	"github.com/Licoy/sshyard/internal/settings"
@@ -43,6 +46,9 @@ type aiState struct {
 	dirty    bool
 	scope    policy.Scope
 
+	// The user explicitly chose this unlisted ID for provider.
+	customModel bool
+
 	sess     *agent.Session
 	box      *modelBox
 	cancel   context.CancelFunc
@@ -63,10 +69,16 @@ type aiState struct {
 	attachGen    int // invalidates a file pick or read when steering starts
 	turnStart    int // first reply item this run can change
 	steer        *aiSteer
-	interrupting bool // keep holding late output even if the resend was revoked
+	queue        []*aiQueued // messages submitted while a turn is running
+	interrupting bool        // keep holding late output even if the resend was revoked
+	// A model change can leave the previous model finishing its turn.
+	lastTotal   int // input and output of the last built-in completion
+	ignoreUsage bool
+	estimate    aiTextEstimate
 	// acpOpts are the ACP agent's model and thinking selectors as its
 	// session last reported them; nil until it reports.
-	acpOpts []acp.Option
+	acpOpts    []acp.Option
+	acpRefused acpRefusal // require a new choice after an unconfirmed option
 	// acpSID is the ACP session that last carried the conversation on,
 	// of the backend acpAgent and run in the sandbox acpCwd: a new
 	// process of that agent loads it when it can, else is told the
@@ -95,15 +107,16 @@ type aiState struct {
 	// scrolled up from it. copied is the code last copied, until when
 	// it shows that it was.
 	md         *markdown.Options
-	scroll     ui.ScrollState
+	scroll     *ui.ScrollState // of timeline
 	copied     string
 	copiedTill time.Time
-	// fullSeen is set once the full access banner is dismissed, until
-	// the pane leaves full access.
-	fullSeen bool
 	// inTerm has an SSH host's assistant type into the linked terminal
 	// (agent.TargetSSHTerminal), not run on channels of its own.
 	inTerm bool
+	// bastion is set once a tool of the pane's SSH host was refused by an
+	// interactive bastion, until the banner offering the terminal is
+	// dismissed.
+	bastion bool
 	// user is who runs the linked terminal, as last read from its server
 	// (aiuser.go).
 	user termUser
@@ -112,9 +125,20 @@ type aiState struct {
 	// still being worked on, as a tool call being written or reviewed.
 	textN, textLen int
 	textAt         time.Time
-	composerInput  ui.Handle
+	composerInput  ui.Element
 	composerGen    int
 }
+
+// timeline is where the pane's timeline is scrolled to.
+func (s *aiState) timeline() *ui.ScrollState {
+	if s.scroll == nil {
+		s.scroll = ui.NewScrollState()
+	}
+	return s.scroll
+}
+
+// toEnd shows the end of the timeline, which it then follows.
+func (s *aiState) toEnd() { s.timeline().ScrollTo(0, math.MaxFloat32) }
 
 type aiItem struct {
 	kind   string // user, text, think, tool, err, interrupted
@@ -259,6 +283,9 @@ func (a *App) refreshHost(c *conn) {
 	}
 }
 
+// refreshMode resolves the pane's mode again. A turn running goes on: its
+// gate reads the mode for each action, and one waiting for an answer is
+// decided again under the new mode. A changed scope does stop the turn.
 func (a *App) refreshMode(c *conn) {
 	if c == nil || c.ai == nil {
 		return
@@ -272,8 +299,8 @@ func (a *App) refreshMode(c *conn) {
 	changed := c.ai.resolved != "" && c.ai.resolved != m
 	c.ai.resolved = m
 	c.ai.mu.Unlock()
-	if changed && (c.ai.sess != nil || c.ai.acp != nil) {
-		a.invalidateAI(c)
+	if changed {
+		a.answerAI(c, policy.ModeChanged)
 	}
 }
 
@@ -500,7 +527,12 @@ func (a *App) aiOutput(c *conn) string {
 func (a *App) SendAI(id int, text string) {
 	text = strings.TrimSpace(text)
 	c := a.conns[id]
-	if c == nil || c.ai == nil || (text == "" && len(c.ai.attach) == 0) || c.ai.running || c.ai.steer != nil {
+	if c == nil || c.ai == nil || (text == "" && len(c.ai.attach) == 0) ||
+		c.ai.running || c.ai.paused || c.ai.steer != nil || c.ai.acpBlocked() || len(c.ai.queue) > 0 {
+		return
+	}
+	if a.unlistedModel(c) != nil {
+		// The composer asks for a choice before consent or keychain access.
 		return
 	}
 	if !a.consented(c.host.ID) {
@@ -511,28 +543,31 @@ func (a *App) SendAI(id int, text string) {
 		a.unlockAISend(c, text)
 		return
 	}
-	files := c.ai.attach
+	a.submitAI(c, aiSubmission{text: text, files: c.ai.attach})
+}
+
+// submitAI takes the authorized question from either the composer or the
+// queue. A queued question never borrows the composer's storage.
+func (a *App) submitAI(c *conn, d aiSubmission) {
 	if settings.IsACP(c.ai.agent) && !hasSSH(c.host) {
 		// An external agent's tools are SSH's; the built-in one types.
 		c.ai.items = append(c.ai.items, aiItem{kind: "err", text: "acp-ssh"})
 		return
 	}
 	if settings.IsACP(c.ai.agent) {
-		a.noteQuestion(c, text, files)
-		a.sendACP(c, text, files)
+		a.sendACP(c, d)
 		return
 	}
 	if err := a.ensureAI(c); err != nil {
 		c.ai.items = append(c.ai.items, aiItem{kind: "err", text: aiErrText(err)})
 		return
 	}
+	text, files := d.text, d.files
+	c.ai.consumeSubmission(d)
 	a.noteQuestion(c, text, files)
 	a.aiRecent[c.host.ID] = c.id
 	c.ai.items = append(c.ai.items, aiItem{kind: "user", text: text, files: files})
-	c.ai.input = ""
-	c.ai.attach = nil
 	c.ai.task = text
-	c.ai.gen++
 	meta := a.aiMeta(c)
 	meta.TermUser = switchedTo(c)
 	if meta.User == "" {
@@ -592,6 +627,13 @@ func (a *App) ContinueAI(id int) {
 	if c == nil || c.ai == nil || c.ai.sess == nil || !c.ai.paused || c.ai.running {
 		return
 	}
+	if a.unlistedModel(c) != nil {
+		return
+	}
+	if err := a.ensureAI(c); err != nil {
+		c.ai.items = append(c.ai.items, aiItem{kind: "err", text: aiErrText(err)})
+		return
+	}
 	session := c.ai.sess
 	a.launch(c, func(ctx context.Context, emit func(agent.Event)) error {
 		return session.Continue(ctx, emit)
@@ -604,6 +646,10 @@ func (a *App) ContinueAI(id int) {
 func (a *App) RetryAI(id, i int) {
 	c := a.conns[id]
 	if c == nil || c.ai == nil || c.ai.running || c.ai.steer != nil || i != len(c.ai.items)-1 || !c.ai.items[i].retry {
+		return
+	}
+	if a.unlistedModel(c) != nil {
+		// Leave the retryable error in place while the user chooses.
 		return
 	}
 	if !a.unlocked() && a.aiNeedsSecrets(c) {
@@ -632,11 +678,6 @@ func (a *App) RetryAI(id, i int) {
 }
 
 func (a *App) launch(c *conn, run func(context.Context, func(agent.Event)) error) {
-	if err := a.ensureAI(c); err != nil {
-		c.ai.items = append(c.ai.items, aiItem{kind: "err", text: aiErrText(err)})
-		return
-	}
-	a.refreshMode(c)
 	ctx, cancel := context.WithCancel(context.Background())
 	c.ai.cancel = cancel
 	c.ai.running = true
@@ -645,6 +686,7 @@ func (a *App) launch(c *conn, run func(context.Context, func(agent.Event)) error
 	state := c.ai
 	state.turn++
 	state.turnStart = len(state.items)
+	state.lastTotal, state.ignoreUsage = 0, false
 	turn, tools := state.turn, state.tools
 	if h, ok := tools.(*hostTools); ok {
 		h.snap()
@@ -688,6 +730,10 @@ func (a *App) onAIEvent(id int, ev agent.Event) {
 		if ev.Tool == nil {
 			return
 		}
+		// The follow-up request after a tool result may omit usage.
+		if ev.Tool.Phase == "done" {
+			c.ai.lastTotal = 0
+		}
 		for i := c.ai.turnStart; i < len(c.ai.items); i++ {
 			if c.ai.items[i].kind == "tool" && c.ai.items[i].tool.ID == ev.Tool.ID {
 				c.ai.items[i].tool = *ev.Tool
@@ -704,6 +750,10 @@ func (a *App) onAIEvent(id int, ev agent.Event) {
 		if ev.Text != "" && trailingText(c.ai.items[c.ai.turnStart:]) != ev.Text {
 			c.ai.items = append(c.ai.items, aiItem{kind: "text", text: ev.Text, hidden: c.ai.interrupting})
 		}
+	case agent.EventUsage:
+		if !c.ai.ignoreUsage && ev.Usage != nil && ev.Usage.Total > 0 {
+			c.ai.lastTotal = ev.Usage.Total
+		}
 	}
 }
 
@@ -717,6 +767,7 @@ func (a *App) onAIDone(id int, err error) {
 	s.running, s.cancel, s.steer = false, nil, nil
 	if s.interrupting {
 		s.finishInterruption(err != nil)
+		s.estimate = aiTextEstimate{}
 		if err != nil {
 			if s.agent == "builtin" && s.sess != nil {
 				s.sess.InterruptTurn()
@@ -739,11 +790,26 @@ func (a *App) onAIDone(id int, err error) {
 	}
 	s.paused = err == agent.ErrPaused || s.sess != nil && s.sess.Paused()
 	if err != nil && err != agent.ErrPaused && !(errors.Is(err, context.Canceled) && onlyAICancellation(err)) {
+		if settings.IsACP(s.agent) {
+			a.acpTurnFailed(s, err)
+		} else {
+			p := a.paneProvider(c)
+			model := s.model
+			if p != nil {
+				model = paneModel(c, p)
+			}
+			a.logAIFailure("chat", p, model, err)
+		}
 		retry := s.agent == "builtin" && s.sess != nil && s.sess.CanRetry()
 		s.items = append(s.items, aiItem{kind: "err", text: a.scrubAI(c, err), retry: retry})
 	}
-	if a.saveChat(c) == nil && steer.matches(c) {
-		a.SendAI(id, steer.input)
+	a.discardStaleAIQueue(c)
+	if a.saveChat(c) == nil {
+		if steer.matches(c) {
+			a.SendAI(id, steer.input)
+		} else if err == nil && !s.paused {
+			a.sendQueuedAI(c)
+		}
 	}
 }
 
@@ -777,6 +843,10 @@ func aiErrText(err error) string {
 	case errors.Is(err, llm.ErrIncompleteResponse):
 		return "incomplete"
 	case errors.Is(err, llm.ErrProtocol):
+		var pe *llm.ProtocolError
+		if errors.As(err, &pe) && knownProtocolCode(pe.Code) {
+			return "protocol:" + pe.Code
+		}
 		return "protocol"
 	case errors.Is(err, llm.ErrTooBig):
 		return "size"
@@ -788,6 +858,93 @@ func aiErrText(err error) string {
 	default:
 		return "request"
 	}
+}
+
+func knownProtocolCode(code string) bool {
+	switch code {
+	case llm.ProtoMissingDelta,
+		llm.ProtoMissingMessage,
+		llm.ProtoDataAfterCompletion,
+		llm.ProtoToolsWithStop,
+		llm.ProtoNoCompletedTools,
+		llm.ProtoNegativeToolIndex,
+		llm.ProtoConflictingToolID,
+		llm.ProtoConflictingToolName,
+		llm.ProtoToolCallMissingID,
+		llm.ProtoToolCallMissingName,
+		llm.ProtoToolCallDuplicateID,
+		llm.ProtoToolCallEmptyArgs,
+		llm.ProtoToolCallInvalidArgs,
+		llm.ProtoBadContentBlock,
+		llm.ProtoDeltaWithoutBlock,
+		llm.ProtoCompletionWithoutResp:
+		return true
+	}
+	return false
+}
+
+// logAIFailure writes a redacted structural diagnostic record to the local
+// runtime log without ever recording API keys, prompts, or raw payloads.
+func (a *App) logAIFailure(stage string, p *settings.AIProvider, model string, err error) {
+	if err == nil {
+		return
+	}
+	category := aiErrText(err)
+	if i := strings.IndexByte(category, ':'); i >= 0 {
+		category = category[:i]
+	}
+	fields := map[string]any{
+		"stage":    stage,
+		"category": category,
+	}
+	if p != nil {
+		if p.ID != "" {
+			fields["provider_id"] = p.ID
+		}
+		if p.Format != "" {
+			fields["format"] = p.Format
+		}
+		if ep := applog.SafeEndpoint(p.BaseURL); ep != "" {
+			fields["endpoint"] = ep
+		}
+	}
+	if model != "" {
+		fields["model"] = model
+	}
+	var pe *llm.ProtocolError
+	if errors.As(err, &pe) {
+		fields["protocol_code"] = pe.Code
+		fields["diag"] = pe.Diag
+	}
+	var api *llm.APIError
+	if errors.As(err, &api) {
+		fields["http_status"] = api.Status
+		if api.Truncated {
+			fields["truncated"] = true
+		}
+		if d := policy.Redact(api.Detail()); d != "" {
+			fields["detail"] = d
+		}
+	}
+	if errors.Is(err, llm.ErrIncompleteResponse) {
+		switch {
+		case errors.Is(err, llm.ErrTokenLimit):
+			fields["incomplete_reason"] = "token_limit"
+		case strings.Contains(err.Error(), "token limit interrupted tool calls"):
+			fields["incomplete_reason"] = "tool_calls_token_limit"
+		default:
+			fields["incomplete_reason"] = "missing_completion"
+		}
+	}
+	var syn *json.SyntaxError
+	if errors.As(err, &syn) {
+		fields["json_syntax_offset"] = syn.Offset
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		fields["network_timeout"] = netErr.Timeout()
+	}
+	a.logEvent("error", "ai.llm", "request failed", fields)
 }
 
 func appendChunk(items []aiItem, kind, text string) []aiItem {
@@ -817,6 +974,7 @@ func (a *App) dropAIItem(c *conn, i int) {
 		return
 	}
 	c.ai.items = append(c.ai.items[:i:i], c.ai.items[i+1:]...)
+	c.ai.estimate = aiTextEstimate{}
 	if i < c.ai.turnStart {
 		c.ai.turnStart--
 	}
@@ -932,12 +1090,16 @@ func (a *App) syncLink(t *layout.Tab, c *conn) {
 			first = o
 		}
 	}
-	c.ai.link = 0
+	link := 0
 	for _, o := range []*conn{focus, kept, first} {
 		if o != nil {
-			c.ai.link = o.id
+			link = o.id
 			break
 		}
+	}
+	if c.ai.link != link {
+		a.revokeAISteer(c)
+		c.ai.link = link
 	}
 }
 
@@ -1015,7 +1177,6 @@ func (a *App) setPaneMode(c *conn, mode string) {
 		a.openFull("pane", c.id)
 		return
 	}
-	a.invalidateAI(c)
 	c.ai.mode = mode
 	a.refreshMode(c)
 	a.saveLayout()
@@ -1041,9 +1202,6 @@ func (a *App) applyFull() {
 		s := a.settings
 		s.AIDefaultMode = "full"
 		_ = a.ApplySettings(s)
-		for _, c := range a.conns {
-			a.refreshMode(c)
-		}
 	case "host":
 		if a.form != nil {
 			a.form.fullOK = true
@@ -1069,6 +1227,11 @@ func (p aiPrompter) Ask(ctx context.Context, pr policy.Prompt) policy.Answer {
 		c := p.a.conns[p.conn.id]
 		if c != p.conn || c.ai != p.state || ctx.Err() != nil {
 			request.ch <- policy.Cancelled
+			return
+		}
+		if asked := pr.Decision.Mode; asked != "" && asked != p.a.modeOf(c) {
+			// The mode changed before the question got here.
+			request.ch <- policy.ModeChanged
 			return
 		}
 		if old := c.ai.pending; old != nil && old.cancelNotification != nil {
@@ -1124,13 +1287,15 @@ func (a *App) pendingAI() *conn {
 	return best
 }
 
-// invalidateAI cancels the current turn before applying new credentials or permissions
+// invalidateAI cancels the current turn before applying new credentials or a new scope
 // The session history stays in memory; the next turn gets a fresh gate and no old grants
 func (a *App) invalidateAI(c *conn) {
 	if c == nil || c.ai == nil {
 		return
 	}
 	a.StopAI(c.id)
+	c.ai.lastTotal, c.ai.ignoreUsage = 0, true
+	c.ai.acpRefused = acpRefusal{}
 	c.ai.dirty = true
 	if c.ai.box != nil {
 		c.ai.box.mu.Lock()

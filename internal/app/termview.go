@@ -13,10 +13,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/Licoy/sshyard/internal/highlight"
+	"github.com/Licoy/sshyard/internal/keymap"
 	"github.com/Licoy/sshyard/internal/session"
 	"github.com/Licoy/sshyard/internal/settings"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/internal/vt"
+	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
@@ -33,6 +35,12 @@ type ptyTarget interface {
 	Terminal() *vt.Terminal
 	Write(p []byte) (int, error)
 	Resize(cols, rows int)
+}
+
+// consoleClearer is a target whose other end keeps a screen of its own,
+// as a Windows console does, and must be told when the view clears it.
+type consoleClearer interface {
+	ClearScreen()
 }
 
 const termPad = 10 // DIPs around the grid, inside the pane card
@@ -61,8 +69,7 @@ type termView struct {
 	// local is a terminal on this computer, whose programs can read its
 	// clipboard themselves (see pasteClipboard).
 	local bool
-	// shortcuts are the shortcuts recorded (settings.Shortcuts), whose
-	// keys the terminal leaves to the app
+	// shortcuts are the recorded app and terminal keys (settings.Shortcuts).
 	shortcuts map[string]string
 	// rightClick is what a right click does (settings.TerminalRightClick)
 	// when no program reads the mouse; copyOnSelect copies a selection as
@@ -94,6 +101,9 @@ type termView struct {
 	// each line's number and the time output reached it
 	// (settings.TerminalLineNumbers, TerminalTimestamps).
 	lineNumbers, timestamps bool
+	// scrollOnKey brings a view scrolled back to the live screen when a
+	// key or a paste goes to the shell (settings.TerminalScrollOnKey).
+	scrollOnKey bool
 	// suggest completes the command typed at the shell's prompt
 	// (settings.TerminalCompletion).
 	suggest termSuggest
@@ -113,6 +123,7 @@ type termView struct {
 	sized               bool
 	first               int // absolute line of the top row last drawn
 	offset              int // lines scrolled into the scrollback
+	pushed              int // Terminal.Pushed last drawn, -1 for none to go by
 	scrollAcc           float32
 	w, h                float32 // the element's size last drawn
 	selA, selB          vt.Pos
@@ -173,7 +184,7 @@ type termView struct {
 }
 
 func newTermView(t ptyTarget, fontSize float32) *termView {
-	return &termView{target: t, fontSize: fontSize, cursorBlink: true}
+	return &termView{target: t, fontSize: fontSize, cursorBlink: true, scrollOnKey: true, pushed: -1}
 }
 
 // metrics measures the cells of the terminal font at a scale, again
@@ -315,10 +326,10 @@ func (v *termView) barOffset(y float32) int {
 // there.
 func (v *termView) barPress(x, y float32) bool {
 	track, thumb, ok := v.scrollBar()
-	if !ok || !track.Contains(x, y) {
+	if !ok || !track.Contains(ui.Point{X: x, Y: y}) {
 		return false
 	}
-	if thumb.Contains(x, y) {
+	if thumb.Contains(ui.Point{X: x, Y: y}) {
 		v.barGrab = y - thumb.Y
 	} else {
 		v.barGrab = thumb.H / 2
@@ -573,8 +584,17 @@ func (v *termView) paint(p *ui.Painter, r ui.Rect, pal *theme.Terminal, focused 
 		}
 		v.cols, v.rows, v.sized = cols, rows, true
 		v.target.Resize(cols, rows)
+		// The lines it pushed or reflowed are not output to hold still for.
+		v.pushed = -1
 	}
 	t := v.target.Terminal()
+	// A view scrolled back stays on the lines it shows while output
+	// pushes more into the scrollback; the live screen follows it.
+	pushed := t.Pushed()
+	if v.offset > 0 && v.pushed >= 0 && pushed >= 0 {
+		v.offset += pushed - v.pushed
+	}
+	v.pushed = pushed
 	v.autoScroll(p)
 	t.SnapshotInto(&v.snap, v.offset)
 	snap := &v.snap
@@ -714,7 +734,7 @@ func (v *termView) paint(p *ui.Painter, r ui.Rect, pal *theme.Terminal, focused 
 		}
 		switch {
 		case !focused:
-			p.Stroke(cur, pal.Cursor, 0, 1/s)
+			p.Border(cur, pal.Cursor, 1/s, 0)
 		case style == vt.CursorUnderline:
 			p.Fill(ui.Rect{X: cx, Y: cy + ch - 2, W: w, H: 2}, pal.Cursor, 0)
 		case style == vt.CursorBar:
@@ -793,7 +813,7 @@ func (v *termView) paintGutter(p *ui.Painter, r ui.Rect, snap *vt.Snapshot, x, y
 
 // gutterText draws text, ASCII, one character a cell from x, its
 // baseline at y.
-func (v *termView) gutterText(p *ui.Painter, text []byte, x, y float32, c ui.Color) {
+func (v *termView) gutterText(p *ui.Painter, text []byte, x, y float32, c mygostyle.Color) {
 	placed := v.placed[:0]
 	for i := range text {
 		for _, g := range v.shapeBytes(text[i:i+1], 0) {
@@ -840,12 +860,32 @@ func (v *termView) caret() ui.Rect {
 	return ui.Rect{X: termPad + v.gutterW() + float32(x)*v.cellW, Y: termPad + float32(y)*v.cellH, W: max(v.cellW, 1), H: max(v.cellH, 1)}
 }
 
+// clearScreen clears the terminal's scrollback and the screen above the
+// cursor's line, as ⌘K does in Terminal.app, and returns the view to the
+// live screen. A full-screen program's screen is left alone.
+func (v *termView) clearScreen() bool {
+	if !v.target.Terminal().ClearScreen() {
+		return false
+	}
+	v.offset = 0
+	v.dragScroll = 0
+	v.selected, v.selecting = false, false
+	v.block.on, v.block.pending = false, false
+	v.selA, v.selB = vt.Pos{}, vt.Pos{}
+	if c, ok := v.target.(consoleClearer); ok {
+		c.ClearScreen()
+	}
+	return true
+}
+
 func (v *termView) send(b []byte) {
 	if len(b) == 0 {
 		return
 	}
 	v.blink.at = time.Time{}
-	v.offset = 0
+	if v.scrollOnKey {
+		v.offset = 0
+	}
 	v.selected = false
 	v.dragScroll = 0
 	if _, err := v.target.Write(b); errors.Is(err, session.ErrInputBusy) && v.inputError != nil {
@@ -984,35 +1024,58 @@ type clipboard interface {
 	WriteClipboard(string)
 }
 
+// appKey sees a key down before the window's shortcuts take it, which
+// they do before input gets it: the text that follows an app shortcut
+// with Alt, as ⌥1 types ¡ on macOS, goes nowhere.
+func (v *termView) appKey(ev inputEvent) {
+	if ev.Kind == inputKeyDown && ev.Mods&ui.Alt != 0 && typesText(ev.Key) && isAppShortcut(v.shortcuts, ev.Key, ev.Mods) {
+		v.swallow = true
+	}
+}
+
+// clipboardKey handles the terminal's configured copy and paste shortcuts
+// on goos and reports whether it took the key. When copy is bound to plain
+// Ctrl+C and nothing is selected, the key is left to interrupt the shell.
+// On Windows, uncustomized Ctrl+C / Ctrl+V also keep Ctrl+Shift+C / V.
+func (v *termView) clipboardKey(goos string, k ui.Key, mods ui.Modifiers, cb clipboard) bool {
+	combo := keymap.Combo{Mods: mods, Key: k}
+	id, alias := clipboardAction(goos, v.shortcuts, combo)
+	switch id {
+	case actTermCopy:
+		// With no selection, the Ctrl+Insert alias goes to the program
+		// as in xterm. An explicit Ctrl+Insert binding still takes it.
+		if !v.selected && (alias && k == ui.KeyInsert || mods == ui.Ctrl && k == ui.KeyC) {
+			return false
+		}
+		if s := v.SelectedText(); s != "" {
+			cb.WriteClipboard(s)
+		}
+	case actTermPaste:
+		v.pasteClipboard(cb)
+	default:
+		return false
+	}
+	v.swallow = typesText(k)
+	return true
+}
+
 // input handles an event; it reports whether it took it.
-func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
+func (v *termView) input(ev inputEvent, cb clipboard) bool {
+	return v.inputFor(runtime.GOOS, ev, cb)
+}
+
+func (v *termView) inputFor(goos string, ev inputEvent, cb clipboard) bool {
 	t := v.target.Terminal()
 	switch ev.Kind {
-	case ui.InputKeyDown:
+	case inputKeyDown:
 		v.swallow = false
 		mods := ev.Mods
 		if isAppShortcut(v.shortcuts, ev.Key, mods) {
+			v.appKey(ev)
 			return false
 		}
-		// Windows also uses Ctrl+V to paste and Ctrl+C to copy a selection.
-		windowsCtrl := runtime.GOOS == "windows" && mods == ui.Ctrl
-		shiftedClipboard := runtime.GOOS != "darwin" && mods&(ui.Ctrl|ui.Shift) == ui.Ctrl|ui.Shift && mods&ui.Alt == 0
-		if windowsCtrl || shiftedClipboard {
-			switch ev.Key {
-			case ui.KeyC:
-				if windowsCtrl && !v.selected {
-					break // Let Ctrl+C interrupt the shell when there is no selection.
-				}
-				if s := v.SelectedText(); s != "" {
-					cb.WriteClipboard(s)
-				}
-				v.swallow = true
-				return true
-			case ui.KeyV:
-				v.pasteClipboard(cb)
-				v.swallow = true
-				return true
-			}
+		if v.clipboardKey(goos, ev.Key, mods, cb) {
+			return true
 		}
 		if mods == ui.Shift {
 			switch ev.Key {
@@ -1022,12 +1085,10 @@ func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
 			case ui.KeyPageDown:
 				v.offset = max(v.offset-max(v.rows-1, 1), 0)
 				return true
-			case ui.KeyInsert:
-				v.pasteClipboard(cb)
-				return true
 			}
 		}
-		if v.suggest.list.shows() && v.suggestKey(ev.Key, mods) {
+		if v.suggest.list.shows() && v.suggestKey(goos, ev.Key, mods) {
+			v.swallow = typesText(ev.Key)
 			if !v.suggest.list.shows() {
 				v.resetAutocomplete()
 			}
@@ -1043,6 +1104,7 @@ func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
 					v.acIndex = (v.acIndex + 1) % len(v.acItems)
 				}
 				v.clampAcScroll()
+				v.swallow = mods == ui.Ctrl && typesText(ev.Key)
 				return true
 			case (mods == 0 && ev.Key == ui.KeyUp) || (mods == ui.Ctrl && ev.Key == ui.KeyP):
 				if !v.acTouched {
@@ -1052,6 +1114,7 @@ func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
 					v.acIndex = (v.acIndex - 1 + len(v.acItems)) % len(v.acItems)
 				}
 				v.clampAcScroll()
+				v.swallow = mods == ui.Ctrl && typesText(ev.Key)
 				return true
 			case mods == 0 && ev.Key == ui.KeyEnter && v.acTouched:
 				v.acceptAutocomplete(v.acIndex)
@@ -1063,8 +1126,9 @@ func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
 				return true
 			}
 		}
-		if v.suggestKey(ev.Key, mods) {
+		if v.suggestKey(goos, ev.Key, mods) {
 			v.resetAutocomplete()
+			v.swallow = typesText(ev.Key)
 			return true
 		}
 		if b, ok := EncodeKey(ev.Key, mods, t.Modes()); ok {
@@ -1083,10 +1147,10 @@ func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
 			return false // the app's shortcuts
 		}
 		return typesText(ev.Key)
-	case ui.InputKeyUp:
+	case inputKeyUp:
 		v.swallow = false
 		return true
-	case ui.InputText:
+	case inputText:
 		if v.swallow {
 			v.swallow = false
 			return true
@@ -1101,11 +1165,11 @@ func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
 		v.send(b)
 		v.fan(func(vt.Modes) []byte { return b })
 		return true
-	case ui.InputCompose:
+	case inputCompose:
 		v.blink.at = time.Time{}
 		v.preedit = ev.Text
 		return true
-	case ui.InputCommand:
+	case inputCommand:
 		switch ev.Text {
 		case "copy", "cut":
 			if s := v.SelectedText(); s != "" {
@@ -1123,7 +1187,7 @@ func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
 			return true
 		}
 		return false
-	case ui.InputPointerDown:
+	case inputPointerDown:
 		if ev.Button == 0 && v.barPress(ev.X, ev.Y) {
 			return true
 		}
@@ -1172,13 +1236,13 @@ func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
 		v.selecting = true
 		v.dragScroll, v.dragAcc, v.dragAt = 0, 0, time.Time{}
 		return true
-	case ui.InputPointerMove:
+	case inputPointerMove:
 		if v.barDrag {
 			v.offset = v.barOffset(ev.Y - v.barGrab)
 			return true
 		}
 		track, _, ok := v.scrollBar()
-		hover := ok && track.Contains(ev.X, ev.Y)
+		hover := ok && track.Contains(ui.Point{X: ev.X, Y: ev.Y})
 		if hover != v.barHover && !v.selecting && !v.held {
 			v.barHover = hover
 			return true
@@ -1230,11 +1294,11 @@ func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
 			return true
 		}
 		return false
-	case ui.InputPointerUp:
+	case inputPointerUp:
 		if v.barDrag {
 			v.barDrag = false
 			track, _, ok := v.scrollBar()
-			v.barHover = ok && track.Contains(ev.X, ev.Y)
+			v.barHover = ok && track.Contains(ui.Point{X: ev.X, Y: ev.Y})
 			return true
 		}
 		if v.held {
@@ -1258,7 +1322,7 @@ func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
 			return true
 		}
 		return false
-	case ui.InputScroll:
+	case inputScroll:
 		if v.cellH == 0 {
 			return false
 		}
@@ -1317,7 +1381,7 @@ func (v *termView) input(ev ui.InputEvent, cb clipboard) bool {
 		}
 		v.offset = max(v.offset-lines, 0)
 		return true
-	case ui.InputZoom:
+	case inputZoom:
 		if v.zoomFont == nil || ev.Scale <= 0 {
 			return false
 		}
@@ -1344,7 +1408,7 @@ const (
 
 // wheelFont makes the font a point larger for each notch the wheel turns
 // up, smaller down, or for each fontScrollStep a touchpad scrolls.
-func (v *termView) wheelFont(ev ui.InputEvent) {
+func (v *termView) wheelFont(ev inputEvent) {
 	n := 0
 	switch {
 	case ev.Precise && ev.Momentum:

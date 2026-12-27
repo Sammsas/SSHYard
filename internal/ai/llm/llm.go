@@ -60,7 +60,7 @@ var ErrTooBig = errors.New("llm: response exceeds the size cap")
 var ErrBaseURL = errors.New("llm: base URL must be http or https with a host")
 
 // Client talks to one endpoint. A nil Temperature or TopP, or a zero
-// MaxTokens, is omitted so the provider's default applies; an Anthropic
+// output limit, is omitted so the provider's default applies; an Anthropic
 // request, which needs max_tokens, then sends AnthropicMaxTokens.
 type Client struct {
 	Format      string
@@ -71,6 +71,9 @@ type Client struct {
 	Temperature *float64
 	TopP        *float64
 	MaxTokens   int
+	// ModelMaxTokens holds opt-in limits by wire ID. The request model
+	// can differ from Model, e.g. after a pane switches models.
+	ModelMaxTokens map[string]int
 	// LegacyMaxTokens sends a Chat Completions limit as max_tokens rather
 	// than max_completion_tokens, for endpoints that know only the old name.
 	LegacyMaxTokens bool
@@ -83,6 +86,10 @@ type Client struct {
 	// then between two pieces of it, before it fails with ErrTimeout.
 	// Zero waits as long as the connection lasts.
 	Timeout time.Duration
+	// OnWarning, when set, receives safe structural diagnostics when a
+	// recoverable provider protocol quirk is normalized (such as tool calls
+	// arriving with finish_reason "stop"). It never carries secrets or bodies.
+	OnWarning func(code string, diag ProtocolDiag)
 }
 
 // Message is one chat message. ToolCalls is set on an assistant message
@@ -137,13 +144,25 @@ type Request struct {
 	Effort   string
 	// MaxTokens overrides the client's when not zero.
 	MaxTokens int
+	// Only streams with an event consumer need Chat's optional usage chunk.
+	includeUsage bool
+}
+
+// Usage is the token accounting a provider reported for one completion.
+// Input is the number of tokens the request put in context.
+type Usage struct {
+	Input  int
+	Output int
+	Total  int
 }
 
 // Event is one piece of streamed text. Thinking is set when the model
-// sends a reasoning delta.
+// sends a reasoning delta; Usage is set once when the provider reports
+// the completion's token accounting.
 type Event struct {
 	Content  string
 	Thinking string
+	Usage    *Usage
 }
 
 // APIError is a non-2xx response. Error never contains the API key.
@@ -200,7 +219,9 @@ func (c *Client) Test(ctx context.Context) error {
 	if c.format() == FormatAnthropic {
 		req.MaxTokens = 16
 	}
-	_, err := c.Stream(ctx, req, nil)
+	probe := *c
+	probe.ModelMaxTokens = nil
+	_, err := probe.Stream(ctx, req, nil)
 	// An explicit token-limit completion is expected for the limited probe;
 	// missing completion or malformed responses must still fail.
 	if errors.Is(err, ErrTokenLimit) {
@@ -227,7 +248,7 @@ func (c *Client) Stream(ctx context.Context, req Request, emit func(Event)) (Mes
 		path    string
 		payload []byte
 		err     error
-		read    func(*bufioReader, func(Event)) (Message, error)
+		read    func(*bufioReader, func(Event), streamOpts) (Message, error)
 	)
 	switch c.format() {
 	case FormatResponses:
@@ -239,7 +260,8 @@ func (c *Client) Stream(ctx context.Context, req Request, emit func(Event)) (Mes
 	case FormatTypeSafe:
 		return Message{}, ErrNoChat
 	default:
-		path, read = "/chat/completions", c.readChat
+		path, read = "/chat/completions", c.readChatWith
+		req.includeUsage = emit != nil
 		payload, err = c.chatPayload(req)
 	}
 	if err != nil {
@@ -256,15 +278,30 @@ func (c *Client) Stream(ctx context.Context, req Request, emit func(Event)) (Mes
 	if err != nil {
 		return Message{}, w.err(c.readErr(ctx, err))
 	}
-	msg, err := read(br, emit)
+	opts := streamOpts{
+		usage:      &wireUsage{},
+		hasTools:   len(req.Tools) > 0,
+		noReqTools: noRequiredTools(req.Tools),
+		model:      model,
+		status:     resp.StatusCode,
+		ctype:      sanitizeContentType(resp.Header.Get("Content-Type")),
+	}
+	msg, err := read(br, emit, opts)
 	if err == nil && br.r.n > br.r.max {
 		err = ErrTooBig
 	}
 	if err != nil {
+		err = enrichProtocolErr(err, c.format(), model, resp.StatusCode, resp.Header.Get("Content-Type"), br.JSON)
 		return Message{}, w.err(c.readErr(ctx, err))
 	}
 	if msg.Opaque != nil {
 		msg.OpaqueFormat, msg.OpaqueModel = c.format(), model
+	}
+	// Usage belongs to the whole completion, including the final size check.
+	if emit != nil {
+		if u := opts.usage.result(c.format()); u != nil {
+			emit(Event{Usage: u})
+		}
 	}
 	return msg, nil
 }
@@ -287,29 +324,64 @@ var (
 
 // validateMessage checks a decoded message, whose Finish each format maps
 // to stop, length or tool_calls.
-func validateMessage(msg Message) error {
+func validateMessage(c *Client, msg *Message, diag ProtocolDiag, opts streamOpts) error {
+	diag.Finish = msg.Finish
+	diag.ContentBytes = len(msg.Content)
+	diag.ToolCalls = toolCallDiags(msg.ToolCalls)
 	switch msg.Finish {
 	case "stop":
 		if len(msg.ToolCalls) != 0 {
-			return fmt.Errorf("%w: tools without tool_calls completion", ErrProtocol)
+			if !opts.hasTools {
+				return protocolErr(ProtoToolsWithStop, "tools without tool_calls completion", diag)
+			}
+			if err := checkToolCalls(msg.ToolCalls, diag); err != nil {
+				return err
+			}
+			// Some OpenAI-compatible inference engines finish a complete,
+			// structurally valid tool-call turn with finish_reason "stop".
+			warnDiag := diag
+			warnDiag.Model = opts.model
+			warnDiag.HTTPStatus = opts.status
+			warnDiag.ContentType = opts.ctype
+			c.warn(ProtoToolsWithStop, warnDiag)
+			msg.Finish = "tool_calls"
+			return nil
 		}
 	case "length":
 		if len(msg.ToolCalls) != 0 {
-			return fmt.Errorf("%w: token limit interrupted tool calls", ErrProtocol)
+			// Do not wrap ErrTokenLimit so Client.Test still rejects truncated
+			// tool calls, while user turns report an incomplete response.
+			return fmt.Errorf("%w: token limit interrupted tool calls", ErrIncompleteResponse)
 		}
 		return ErrTokenLimit
 	case "tool_calls":
 		if len(msg.ToolCalls) == 0 {
-			return fmt.Errorf("%w: no completed tools", ErrProtocol)
+			return protocolErr(ProtoNoCompletedTools, "no completed tools", diag)
 		}
 	default:
 		return fmt.Errorf("%w: missing or unsuccessful completion", ErrIncompleteResponse)
 	}
-	ids := make(map[string]bool)
-	for _, tc := range msg.ToolCalls {
+	return checkToolCalls(msg.ToolCalls, diag)
+}
+
+func checkToolCalls(calls []ToolCall, diag ProtocolDiag) error {
+	ids := make(map[string]bool, len(calls))
+	for _, tc := range calls {
+		if strings.TrimSpace(tc.ID) == "" {
+			return protocolErr(ProtoToolCallMissingID, "missing tool call id", diag)
+		}
+		if strings.TrimSpace(tc.Name) == "" {
+			return protocolErr(ProtoToolCallMissingName, "missing tool call name", diag)
+		}
+		if ids[tc.ID] {
+			return protocolErr(ProtoToolCallDuplicateID, "duplicate tool call id", diag)
+		}
 		args := bytes.TrimSpace([]byte(tc.Arguments))
-		if strings.TrimSpace(tc.ID) == "" || strings.TrimSpace(tc.Name) == "" || ids[tc.ID] || len(args) == 0 || args[0] != '{' || !json.Valid(args) {
-			return fmt.Errorf("%w: incomplete tool call", ErrProtocol)
+		if len(args) == 0 {
+			return protocolErr(ProtoToolCallEmptyArgs, "empty tool call arguments", diag)
+		}
+		if args[0] != '{' || !json.Valid(args) {
+			return protocolErr(ProtoToolCallInvalidArgs, "invalid tool call arguments JSON", diag)
 		}
 		ids[tc.ID] = true
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/Licoy/sshyard/internal/assets"
 	"github.com/Licoy/sshyard/internal/session"
 	"github.com/Licoy/sshyard/internal/sftpsvc"
+	"github.com/Licoy/sshyard/locales"
 )
 
 // hostTools runs one pane's tools on the host's pooled SSH connection.
@@ -78,7 +79,7 @@ func (h *hostTools) connect(ctx context.Context) error {
 	cfg := h.a.hostConfig(h.host, h.c, func(context.Context) (session.Credentials, error) {
 		return h.a.credentials(h.c, h.host)
 	})
-	client, release, err := h.a.pool.Acquire(ctx, h.a.poolKey(h.host), cfg)
+	client, release, err := h.a.pool.Acquire(ctx, cfg.Key, cfg)
 	if err != nil {
 		return err
 	}
@@ -143,6 +144,45 @@ type toolArgs struct {
 }
 
 func (h *hostTools) Call(ctx context.Context, name string, raw json.RawMessage) (string, int, error) {
+	text, code, err := h.call(ctx, name, raw)
+	if err == nil && name != "pane_output" && bastionGated(text) {
+		h.noteBastion()
+		text = joinOut(text, bastionNote)
+	}
+	return text, code, err
+}
+
+// bastionMarks are what an interactive bastion such as JumpServer answers
+// on a command channel (no PTY) and over SFTP until an asset is chosen in
+// its menu.
+var bastionMarks = []string{"No PTY requested.", "please select one of the assets"}
+
+// bastionNote tells the model why its own channels cannot reach the
+// machine behind an interactive bastion, and what the user can turn on.
+const bastionNote = "This host is an interactive bastion (such as JumpServer): " +
+	"until an asset is chosen in its menu it answers command channels and SFTP like this, " +
+	"so run_command and the file tools cannot reach the machine behind it. Do not retry them. " +
+	"Tell the user to turn on \"Run Commands in Terminal\" in this pane: you then type into the linked terminal, " +
+	"where you can choose the asset in the bastion's menu and run commands on it."
+
+// bastionGated reports a tool result that is a bastion's refusal: a
+// command whose whole output is its no-PTY reply, or its SFTP error.
+func bastionGated(text string) bool {
+	t := strings.TrimSpace(text)
+	return t == bastionMarks[0] || strings.Contains(t, bastionMarks[1])
+}
+
+// noteBastion has the pane offer to run in the terminal (aiBastionBanner).
+func (h *hostTools) noteBastion() {
+	c := h.c
+	h.a.post(func() {
+		if c.ai != nil {
+			c.ai.bastion = true
+		}
+	})
+}
+
+func (h *hostTools) call(ctx context.Context, name string, raw json.RawMessage) (string, int, error) {
 	h.counted = false
 	var args toolArgs
 	if len(bytes.TrimSpace(raw)) > 0 {
@@ -292,6 +332,16 @@ func (h *hostTools) commandTimeout(ctx context.Context, cmd, dir string, seconds
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return text, -1, err
+		}
+		// Translate only errors from the runner, never a command's own output.
+		if errors.Is(err, remote.ErrStartUnconfirmed) {
+			if bastionGated(text) {
+				return text, code, nil // Call recognizes the bastion's exact refusal.
+			}
+			return joinOut(locales.AiCommandStartUnconfirmed(), text), code, nil
+		}
+		if errors.Is(err, remote.ErrInvalidCommand) {
+			return locales.AiCommandNullByte(), code, nil
 		}
 		text = joinOut(text, err.Error())
 		if code == 0 {

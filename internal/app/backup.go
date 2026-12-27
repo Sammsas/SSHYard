@@ -16,13 +16,16 @@ import (
 
 	"github.com/Licoy/sshyard/internal/assets"
 	"github.com/Licoy/sshyard/internal/backup"
+	"github.com/Licoy/sshyard/internal/backup/folder"
 	"github.com/Licoy/sshyard/internal/backup/gist"
 	"github.com/Licoy/sshyard/internal/icons"
 	"github.com/Licoy/sshyard/internal/keychain"
+	"github.com/Licoy/sshyard/internal/rdp"
 	"github.com/Licoy/sshyard/internal/settings"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/internal/vault"
 	"github.com/Licoy/sshyard/locales"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -38,6 +41,8 @@ type backupPayload struct {
 	Assets     assets.Snapshot   `json:"assets"`
 	Settings   settings.Settings `json:"settings"`
 	KnownHosts string            `json:"knownHosts,omitempty"`
+	// RDPCerts are the remote desktop certificates trusted.
+	RDPCerts string `json:"rdpCerts,omitempty"`
 	// Secrets are the entries above, by key; never the master key or MCP token.
 	Secrets map[string][]byte `json:"secrets,omitempty"`
 }
@@ -47,12 +52,14 @@ const (
 	backupAssets   = "assets.json"
 	backupSettings = "settings.json"
 	backupKnown    = "known_hosts"
+	backupRDPCerts = rdp.KnownCertsFile
 	backupSecrets  = "secrets.json"
 )
 
 // packBackup is the archive of p, made on this device.
 func (a *App) packBackup(p backupPayload) ([]byte, error) {
 	p.Settings.Background = settings.DefaultBackground()
+	p.Settings.AgentSocket = ""
 	files := map[string][]byte{}
 	var err error
 	if files[backupAssets], err = json.Marshal(p.Assets); err != nil {
@@ -63,6 +70,9 @@ func (a *App) packBackup(p backupPayload) ([]byte, error) {
 	}
 	if p.KnownHosts != "" {
 		files[backupKnown] = []byte(p.KnownHosts)
+	}
+	if p.RDPCerts != "" {
+		files[backupRDPCerts] = []byte(p.RDPCerts)
 	}
 	if p.Secrets != nil {
 		if files[backupSecrets], err = json.Marshal(p.Secrets); err != nil {
@@ -95,6 +105,7 @@ func unpackBackup(plain []byte) (backupPayload, error) {
 		return p, vault.ErrCorrupt
 	}
 	p.KnownHosts = string(files[backupKnown])
+	p.RDPCerts = string(files[backupRDPCerts])
 	if b, ok := files[backupSecrets]; ok && json.Unmarshal(b, &p.Secrets) != nil {
 		return p, vault.ErrCorrupt
 	}
@@ -142,7 +153,7 @@ func backupSecretKeys(snap assets.Snapshot, provs []settings.AIProvider) []strin
 			out = append(out, keychain.Host(h.ID, keychain.Password))
 		}
 		if h.Auth == assets.AuthKey {
-			out = append(out, keychain.Host(h.ID, keychain.PrivateKey), keychain.Host(h.ID, keychain.Passphrase))
+			out = append(out, keychain.Host(h.ID, keychain.PrivateKey), keychain.Host(h.ID, keychain.Passphrase), keychain.Host(h.ID, keychain.Password))
 		}
 		if h.Startup {
 			out = append(out, keychain.HostStartup(h.ID))
@@ -175,11 +186,22 @@ func (a *App) collectBackup(secrets bool) (backupPayload, error) {
 	p := backupPayload{Assets: a.store.Snapshot(), Settings: a.settings}
 	p.Settings.BackupTargets, p.Settings.DefaultBackupPassword = nil, false
 	p.Settings.Background = settings.DefaultBackground()
+	p.Settings.AgentSocket = ""
 	// What starts a program on this computer is not taken by a restore,
 	// so it is not put in a backup either.
 	p.Settings.AIACPAgents, p.Settings.AIACP, p.Settings.AIDefaultAgent = nil, nil, ""
+	// Nor is a host's pre-connect command, whose secret backupSecretKeys
+	// never names.
+	for i := range p.Assets.Hosts {
+		p.Assets.Hosts[i].PreConnect, p.Assets.Hosts[i].PreConnectTimeout = false, 0
+	}
 	if b, err := a.known.Contents(); err == nil {
 		p.KnownHosts = string(b)
+	}
+	if a.rdpCerts != nil {
+		if b, err := a.rdpCerts.Contents(); err == nil {
+			p.RDPCerts = string(b)
+		}
 	}
 	if !secrets {
 		return p, nil
@@ -231,6 +253,19 @@ func (a *App) restoreBackup(m locales.Messages, p backupPayload) error {
 	}
 	tx := &secretTx{kc: a.kc}
 	var changes []keychain.Change
+	// Nor does a restore add or change a pre-connect command, a program
+	// this computer starts: each host keeps the one it has here, and one
+	// the backup has is dropped. A host that is no longer SSH loses it.
+	for i, h := range snap.Hosts {
+		cur, exists := a.store.Get(h.ID)
+		keep := exists && cur.PreConnect && h.Protocol == cur.Protocol && cur.SSH()
+		snap.Hosts[i].PreConnect, snap.Hosts[i].PreConnectTimeout = keep, 0
+		if keep {
+			snap.Hosts[i].PreConnectTimeout = cur.PreConnectTimeout
+		} else if exists && cur.PreConnect {
+			changes = append(changes, keychain.Change{Key: keychain.HostPreConnect(h.ID), Delete: true})
+		}
+	}
 	for _, key := range backupSecretKeys(snap, p.Settings.AIProviders) {
 		if v := p.Secrets[key]; len(v) > 0 {
 			changes = append(changes, keychain.Change{Key: key, Value: v})
@@ -308,6 +343,11 @@ func (a *App) restoreBackup(m locales.Messages, p backupPayload) error {
 	}
 	if p.KnownHosts != "" {
 		if _, err := a.known.Merge([]byte(p.KnownHosts)); err != nil {
+			a.toastError(m.ErrGeneric(err.Error()))
+		}
+	}
+	if p.RDPCerts != "" && a.rdpCerts != nil {
+		if _, err := a.rdpCerts.Merge([]byte(p.RDPCerts)); err != nil {
 			a.toastError(m.ErrGeneric(err.Error()))
 		}
 	}
@@ -398,22 +438,27 @@ func backupIDs(snap assets.Snapshot, provs []settings.AIProvider) []string {
 // device, cur: what belongs to this device stays (the window's layout and
 // materials, the layout of its files panes and editor windows, the fonts
 // installed here, the MCP endpoint, the places it backs up to and its
-// default backup password, the folder of its session logs, the external
-// ACP agents it starts and its default agent), AI providers are merged by
-// ID and the hosts that confirmed AI use are joined.
+// default backup password, its download and session log folders, the
+// external ACP agents it starts and its default agent), AI providers are
+// merged by ID and the hosts that confirmed AI use are joined.
 func mergeSettings(cur, in settings.Settings) settings.Settings {
 	out := in
 	out.Background = cur.Background
+	out.AgentSocket = cur.AgentSocket
 	out.RememberLayout = cur.RememberLayout
 	out.SidebarWidth, out.SidebarHidden = cur.SidebarWidth, cur.SidebarHidden
+	out.RailWidth = cur.RailWidth
 	out.ChromeMaterial, out.ContentMaterial = cur.ChromeMaterial, cur.ContentMaterial
 	out.TrayClick, out.TrayMaterial, out.TrayHeight = cur.TrayClick, cur.TrayMaterial, cur.TrayHeight
 	out.UIFont, out.TerminalFont = cur.UIFont, cur.TerminalFont
 	out.FilesDual, out.FilesSplit = cur.FilesDual, cur.FilesSplit
+	out.DownloadDir, out.FilesLocalDir = cur.DownloadDir, cur.FilesLocalDir
+	out.TerminalTransfer.DownloadDir = cur.TerminalTransfer.DownloadDir
 	out.EditorTreeWidth, out.EditorTreeHidden = cur.EditorTreeWidth, cur.EditorTreeHidden
-	// A backup never turns the MCP endpoint on, nor lets it use the keys
-	// of this computer: that is asked here.
+	// A backup never turns the MCP endpoint on, changes which hosts it
+	// exposes, nor lets it use the keys of this computer: that is asked here.
 	out.MCPEnabled, out.MCPPort, out.LocalKeysMCP = cur.MCPEnabled, cur.MCPPort, cur.LocalKeysMCP
+	out.MCPAllowlist, out.MCPAllowedHosts = cur.MCPAllowlist, slices.Clone(cur.MCPAllowedHosts)
 	// Nor does it choose where this device backs up to, nor where it
 	// keeps its session logs.
 	out.BackupTargets, out.DefaultBackupPassword = slices.Clone(cur.BackupTargets), cur.DefaultBackupPassword
@@ -458,6 +503,10 @@ func backupErrText(m locales.Messages, err error) string {
 		return m.ErrCloudTooLarge()
 	case errors.Is(err, backup.ErrAuth), errors.Is(err, gist.ErrToken):
 		return m.ErrCloudAuth()
+	case errors.Is(err, folder.ErrPath):
+		return m.ErrTargetFolder()
+	case errors.Is(err, folder.ErrDenied):
+		return m.ErrFolderDenied()
 	case errors.Is(err, backup.ErrNotFound):
 		return m.ErrCloudNotFound()
 	case errors.Is(err, errBackupKey):
@@ -714,114 +763,129 @@ func (a *App) restoreDone(m locales.Messages, f *backupForm, p backupPayload, er
 }
 
 // backupSection is the settings' backup page.
-func (a *App) backupSection(c *ui.Context, m locales.Messages, tok theme.Tokens) {
-	a.defaultPasswordSection(c, m, tok)
-	a.settingsSection(c, tok, nil, "", func(g *settingsGroup) {
+func (a *App) backupSection(m locales.Messages, tok theme.Tokens) {
+	a.defaultPasswordSection(m, tok)
+	a.settingsSection(tok, nil, "", func(g *settingsGroup) {
 		g.row(m.ExportBackup(), m.ExportBackupNote(), func() {
-			if pill(c, m.ExportEllipsis(), false, false, a.p.SaveFile == nil) {
+			pill(m.ExportEllipsis(), false, false, func() bool { return a.p.SaveFile == nil }, func() {
 				a.openExport()
-			}
+			})
 		})
 		g.row(m.RestoreBackup(), m.RestoreBackupNote(), func() {
-			if pill(c, m.KeyChooseFile(), false, false, a.p.PickFile == nil) {
+			pill(m.KeyChooseFile(), false, false, func() bool { return a.p.PickFile == nil }, func() {
 				a.pickBackup(m)
-			}
+			})
 		})
 	})
-	a.cloudSection(c, m, tok)
+	a.cloudSection(m, tok)
 }
 
 // backupView is the export or restore sheet.
-func (a *App) backupView(c *ui.Context, m locales.Messages) {
-	f := a.backup
-	if f == nil {
-		return
-	}
-	tok := currentTokens(c)
-	sheet(stickyModal(c, &a.backingUp, func() {
-		ui.Column(c).Gap(18).Width(460).Children(func() {
-			title, sub := m.ExportBackup(), ""
-			if f.restore {
-				title, sub = m.RestoreBackup(), f.name
-			}
-			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-				tile(c, icons.Backup, tok.TintAt(6), 36)
-				ui.Column(c).Gap(1).Shrink(1).Children(func() {
-					sheetTitle(c, title)
-					if sub != "" {
-						ui.Text(c, sub).FontSize(theme.Footnote).TextColor(tok.TextMuted).SingleLine()
-					}
-				})
-			})
-			choose := !f.restore && a.settings.DefaultBackupPassword
-			typed := !choose || f.source == pwCustom
-			ui.Form(c, func() {
-				if choose {
-					passwordSource(c, m, "bk:source", &f.source)
+func (a *App) backupView(m locales.Messages) {
+	anew(func() *backupForm { return a.backup }, func(f *backupForm) {
+		if f == nil {
+			return
+		}
+		tok := currentTokens()
+		stickyModal(&a.backingUp, func(panel ui.Element) {
+			sheet(panel, tok)
+			ui.Column().Style(s.Gap(18), s.Width(460)).Children(func() {
+				title, sub := m.ExportBackup(), ""
+				if f.restore {
+					title, sub = m.RestoreBackup(), f.name
 				}
-				if !typed {
-					return
-				}
-				ui.Field(c, m.BackupPassword(), func() {
-					in := formTextInput(c.Key("bk:pw"), &f.password).Password().AutoFocus().Disabled(f.busy)
-					a.backupHold.apply(c, f, in)
-					if in.Submitted() && f.restore {
-						a.RestoreBackup(m)
-					}
-				})
-				if !f.restore {
-					ui.Field(c, m.ConfirmPassword(), func() {
-						if formTextInput(c.Key("bk:confirm"), &f.confirm).Password().Disabled(f.busy).Submitted() {
-							a.ExportBackup(m)
+				ui.Row().Style(s.Gap(12), s.Align(s.Center)).Children(func() {
+					tile(icons.Backup, tok.TintAt(6), 36)
+					ui.Column().Style(s.Gap(1), s.Shrink(1)).Children(func() {
+						sheetTitle(title)
+						if sub != "" {
+							ui.Text(sub).Style(s.FontSize(theme.Footnote), s.TextColor(tok.TextMuted), s.SingleLine(true))
 						}
 					})
-				}
-			})
-			if !typed {
-				ui.Text(c, m.DefaultBackupPasswordUsed()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-			}
-			if f.restore {
-				if !f.created.IsZero() {
-					ui.Text(c, m.BackupMadeOn(f.created.Local().Format("2006-01-02 15:04"))).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-				}
-				ui.Text(c, m.BackupRestoreNote()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-			} else {
-				ui.Row(c).Gap(16).AlignItems(ui.Center).FillWidth().Children(func() {
-					ui.Column(c).Grow(1).Shrink(1).Gap(2).Children(func() {
-						ui.Text(c, m.BackupIncludeSecrets()).FontSize(theme.Body).FontWeight(500)
-						ui.Text(c, m.BackupIncludeSecretsNote()).FontSize(theme.Caption).TextColor(tok.TextMuted)
-					})
-					formDisabled(formSwitch(c.Key("bk:secrets"), &f.secrets).Label(m.BackupIncludeSecrets()), f.busy)
 				})
-				ui.Text(c, m.BackupExportWarning()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-			}
-			if f.err != "" {
-				ui.Text(c, f.err).FontSize(theme.Footnote).TextColor(tok.Danger)
-			}
-			ui.Box(c).Height(1).FillWidth().Background(tok.Line)
-			ui.Row(c).Gap(8).Children(func() {
-				ui.Spacer(c)
-				if pill(c, m.Cancel(), false, false, false) {
-					a.backingUp = false
-				}
-				switch {
-				case f.restore && f.busy:
-					pill(c, m.BackupRestoring(), true, false, true)
-				case f.restore:
-					if pill(c, m.Restore(), true, false, false) {
-						a.RestoreBackup(m)
-					}
-				case f.busy:
-					pill(c, m.BackupExporting(), true, false, true)
-				default:
-					if pill(c, m.ExportEllipsis(), true, false, false) {
-						a.ExportBackup(m)
-					}
-				}
+				choose := func() bool { return !f.restore && a.settings.DefaultBackupPassword }
+				typed := func() bool { return !choose() || f.source == pwCustom }
+				ui.Form(func() {
+					show(choose, func() {
+						passwordSource(m, "bk:source", &f.source)
+					})
+					show(typed, func() {
+						ui.Field(m.BackupPassword(), func() {
+							in := formTextInput(&f.password).Password(true).OnSubmit(func() {
+								if f.restore {
+									a.RestoreBackup(m)
+								}
+							})
+							a.backupHold.apply(f, in.AutoFocus().Disabled(val(func() bool { return f.busy })))
+						})
+						show(func() bool { return !f.restore }, func() {
+							ui.Field(m.ConfirmPassword(), func() {
+								formTextInput(&f.confirm).Password(true).OnSubmit(func() {
+									a.ExportBackup(m)
+								}).Disabled(val(func() bool { return f.busy }))
+							})
+						})
+					})
+				})
+				show(func() bool { return !typed() }, func() {
+					ui.Text(m.DefaultBackupPasswordUsed()).Style(s.FontSize(theme.Footnote), s.TextColor(tok.TextMuted))
+				})
+				show(func() bool { return f.restore }, func() {
+					show(func() bool { return !f.created.IsZero() }, func() {
+						ui.Text(val(func() string { return m.BackupMadeOn(f.created.Local().Format("2006-01-02 15:04")) })).Style(s.FontSize(theme.Footnote), s.TextColor(tok.TextMuted))
+					})
+					ui.Text(m.BackupRestoreNote()).Style(s.FontSize(theme.Footnote), s.TextColor(tok.TextMuted))
+				}, func() {
+					ui.Row().Style(s.Gap(16), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Shrink(1), s.Gap(2)).Children(func() {
+							ui.Text(m.BackupIncludeSecrets()).Style(s.FontSize(theme.Body), s.FontWeight(500))
+							ui.Text(m.BackupIncludeSecretsNote()).Style(s.FontSize(theme.Caption), s.TextColor(tok.TextMuted))
+						})
+						formDisabled(formSwitch(&f.secrets).Label(m.BackupIncludeSecrets()), val(func() bool { return f.busy }))
+					})
+					ui.Text(m.BackupExportWarning()).Style(s.FontSize(theme.Footnote), s.TextColor(tok.TextMuted))
+				})
+				show(func() bool { return f.err != "" }, func() {
+					ui.Text(val(func() string { return f.err })).Style(s.FontSize(theme.Footnote), s.TextColor(tok.Danger))
+				})
+				ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(tok.Line))
+				ui.Row().Style(s.Gap(8)).Children(func() {
+					ui.Spacer()
+					pill(m.Cancel(), false, false, false, func() {
+						a.backingUp = false
+					})
+					anew(func() int {
+						switch {
+						case f.restore && f.busy:
+							return 1
+						case f.restore:
+							return 2
+						case f.busy:
+							return 3
+						default:
+							return 4
+						}
+					}, func(v int) {
+						switch v {
+						case 1: // f.restore && f.busy
+							pill(m.BackupRestoring(), true, false, true, func() {})
+						case 2: // f.restore
+							pill(m.Restore(), true, false, false, func() {
+								a.RestoreBackup(m)
+							})
+						case 3: // f.busy
+							pill(m.BackupExporting(), true, false, true, func() {})
+						case 4: //
+							pill(m.ExportEllipsis(), true, false, false, func() {
+								a.ExportBackup(m)
+							})
+						}
+					})
+				})
 			})
 		})
-	}), tok)
-	if !a.backingUp && a.backup == f {
-		a.closeBackup()
-	}
+		when(func() bool { return !a.backingUp && a.backup == f }, func() {
+			a.closeBackup()
+		})
+	})
 }

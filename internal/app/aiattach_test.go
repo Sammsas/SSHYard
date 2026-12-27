@@ -15,6 +15,7 @@ import (
 	"github.com/Licoy/sshyard/internal/ai/agent"
 	"github.com/Licoy/sshyard/internal/ai/llm"
 	"github.com/egoist/mygo/transfer"
+	"github.com/egoist/mygo/ui"
 )
 
 // partsModel answers at once, keeping the last question it was asked.
@@ -100,14 +101,14 @@ func TestAIPaneAttachments(t *testing.T) {
 	notes := write("notes.txt", []byte("disk is full"))
 	extra := write("extra.md", []byte("# extra"))
 	blob := write("blob.bin", []byte{0, 1, 2, 3})
-	a.p.PickFiles = func(string) ([]string, error) { return []string{shot, notes, extra, blob}, nil }
+	a.p.PickFiles = func(string, ...string) ([]string, error) { return []string{shot, notes, extra, blob}, nil }
 	id, err := a.OpenAI(h.ID, openAt{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cn := a.conns[id]
 	a.setSidebarHidden(true)
-	tt.Frame()
+	frame(tt)
 	mustClick(t, tt, "Attach Files")
 	waitFor(t, tt, "attachments", func() bool {
 		return len(cn.ai.attach) == 3 && tt.HasText("“blob.bin” can’t be attached: only images, PDFs and text files can.")
@@ -123,22 +124,22 @@ func TestAIPaneAttachments(t *testing.T) {
 		t.Fatalf("attached %q", got)
 	}
 	mustClick(t, tt, "Remove extra.md")
-	tt.Frame()
+	frame(tt)
 	if got := names(); !slices.Equal(got, []string{"shot.png", "notes.txt"}) {
 		t.Fatalf("after removing extra.md: %q", got)
 	}
 	mustClick(t, tt, "Preview shot.png")
-	tt.Frame()
+	frame(tt)
 	if a.attachmentPreview == nil {
 		t.Fatal("composer image did not open the top-level preview")
 	}
 	mustClick(t, tt, "Close Preview")
-	tt.Frame()
+	frame(tt)
 	if a.attachmentPreview != nil {
 		t.Fatal("composer image preview did not close")
 	}
 	mustClick(t, tt, "Remove shot.png")
-	tt.Frame()
+	frame(tt)
 	if got := names(); !slices.Equal(got, []string{"notes.txt"}) {
 		t.Fatalf("after removing shot.png: %q", got)
 	}
@@ -147,7 +148,7 @@ func TestAIPaneAttachments(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.addAttach(cn, imageAgain)
-	tt.Frame()
+	frame(tt)
 	mustClick(t, tt, "Send")
 	waitFor(t, tt, "reply", func() bool { return !cn.ai.running && paneHas(a, id, "Seen.") })
 	q := model.question()
@@ -162,18 +163,18 @@ func TestAIPaneAttachments(t *testing.T) {
 	}
 
 	mustClick(t, tt, "Preview shot.png")
-	tt.Frame()
+	frame(tt)
 	if a.attachmentPreview == nil {
 		t.Fatal("sent image did not open the top-level preview")
 	}
 	mustClick(t, tt, "Close Preview")
-	tt.Frame()
+	frame(tt)
 	if a.attachmentPreview != nil {
 		t.Fatal("sent image preview did not close")
 	}
 
 	in := mustFind(t, tt, "Ask about this host")
-	if !tt.DropFiles(in.X+in.W/2, in.Y+in.H/2, notes) {
+	if !tt.DropFiles(ui.Point{X: in.X + in.W/2, Y: in.Y + in.H/2}, notes) {
 		t.Fatal("the composer took no drop")
 	}
 	waitFor(t, tt, "dropped", func() bool { return slices.Equal(names(), []string{"notes.txt"}) })
@@ -184,9 +185,8 @@ func TestAIPaneAttachments(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.addAttach(cn, img)
-	tt.Frame()
-	if len(cn.ai.attach) != 1 || !tt.HasText("“shot.png” can’t be attached: this agent reads text files only.") {
-		t.Fatalf("ACP took an image: %d %q", len(cn.ai.attach), tt.Texts())
+	if !slices.Equal(names(), []string{"notes.txt", "shot.png"}) || !bytes.Equal(cn.ai.attach[1].data, img.data) {
+		t.Fatal("the first ACP draft lost its image before capability negotiation")
 	}
 }
 
@@ -202,7 +202,7 @@ func TestAIPasteAttachments(t *testing.T) {
 		t.Fatal(err)
 	}
 	cn := a.conns[id]
-	tt.Frame()
+	frame(tt)
 	notes := filepath.Join(t.TempDir(), "notes.txt")
 	if err := os.WriteFile(notes, []byte("disk is full"), 0o600); err != nil {
 		t.Fatal(err)
@@ -253,7 +253,7 @@ func TestAIPasteAttachments(t *testing.T) {
 	if a.pasteAttach(cn, a.svc, "table") {
 		t.Fatal("text with an image beside it taken as an attachment")
 	}
-	tt.Frame()
+	frame(tt)
 	if len(cn.ai.attach) != 2 {
 		t.Fatalf("attachments after text pastes: %d", len(cn.ai.attach))
 	}

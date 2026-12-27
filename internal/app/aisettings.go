@@ -13,11 +13,13 @@ import (
 
 	"github.com/Licoy/sshyard/internal/ai/llm"
 	"github.com/Licoy/sshyard/internal/aibrands"
+	"github.com/Licoy/sshyard/internal/applog"
 	"github.com/Licoy/sshyard/internal/icons"
 	"github.com/Licoy/sshyard/internal/keychain"
 	"github.com/Licoy/sshyard/internal/settings"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/locales"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -44,6 +46,7 @@ type providerForm struct {
 	hold     focusHold
 	// proxy is the proxy choice (settings.AIProvider.Proxy)
 	proxy string
+	meta  providerMetadata
 }
 
 // providerFormats are the wire formats in the order the sheet lists them.
@@ -88,111 +91,156 @@ func (a *App) llmClient(p settings.AIProvider, key string) *llm.Client {
 	for k, v := range p.Headers {
 		hdr[k] = v
 	}
+	endpoint := applog.SafeEndpoint(p.BaseURL)
 	cl := &llm.Client{Format: p.Format, BaseURL: p.BaseURL, APIKey: key, Model: p.Model, Headers: hdr,
 		Temperature: p.Temperature, TopP: p.TopP, LegacyMaxTokens: p.LegacyMaxTokens, HTTP: a.proxyClient(p.Proxy),
-		Timeout: time.Duration(a.settings.AIRequestTimeout) * time.Second}
+		Timeout: time.Duration(a.settings.AIRequestTimeout) * time.Second,
+		OnWarning: func(code string, diag llm.ProtocolDiag) {
+			fields := map[string]any{"code": code, "diag": diag}
+			if p.ID != "" {
+				fields["provider_id"] = p.ID
+			}
+			if endpoint != "" {
+				fields["endpoint"] = endpoint
+			}
+			a.logEvent("warn", "ai.llm", "protocol compatibility fallback", fields)
+		}}
 	if p.MaxTokens != nil {
 		cl.MaxTokens = *p.MaxTokens
+	} else if p.CanChat() {
+		for id, d := range p.ModelDefaults {
+			if n := d.RequestLimit(); n > 0 {
+				if cl.ModelMaxTokens == nil {
+					cl.ModelMaxTokens = make(map[string]int)
+				}
+				cl.ModelMaxTokens[id] = n
+			}
+		}
 	}
 	return cl
 }
 
-func (a *App) aiSettings(c *ui.Context, m locales.Messages, tok theme.Tokens, s *settings.Settings, changed *bool) {
-	a.settingsSection(c, tok, nil, "", func(g *settingsGroup) {
+func (a *App) aiSettings(m locales.Messages, tok theme.Tokens, s *settings.Settings, changed *bool) {
+	a.settingsSection(tok, nil, "", func(g *settingsGroup) {
 		g.row(m.AiDefaultAgent(), "", func() {
 			// The built-in agent, then each ACP agent by name; a backend
 			// the file names but this build lacks shows as it is.
-			names := acpNames(s.AIACPAgents)
-			opts := append([]string{m.AiBuiltin()}, names...)
-			backends := []string{"builtin"}
-			for _, cfg := range s.AIACPAgents {
-				backends = append(backends, "acp:"+cfg.ID)
-			}
-			cur := m.AiBuiltin()
-			if cfg, ok := s.ACP(s.AIDefaultAgent); ok {
-				cur = names[slices.IndexFunc(s.AIACPAgents, func(o settings.ACPConfig) bool { return o.ID == cfg.ID })]
-			} else if s.AIDefaultAgent != "" && s.AIDefaultAgent != "builtin" {
-				opts = append(opts, s.AIDefaultAgent)
-				backends = append(backends, s.AIDefaultAgent)
-				cur = s.AIDefaultAgent
-			}
-			if formSelect(c.Key("aiagentdef"), &cur, opts).Label(m.AiDefaultAgent()).Width(180).Changed() {
-				if i := slices.Index(opts, cur); i >= 0 {
-					s.AIDefaultAgent = backends[i]
-					*changed = true
+			type choices struct{ names, ids []string }
+			anewValue(func() choices {
+				all := choices{append([]string{m.AiBuiltin()}, acpNames(s.AIACPAgents)...), []string{"builtin"}}
+				for _, cfg := range s.AIACPAgents {
+					all.ids = append(all.ids, "acp:"+cfg.ID)
 				}
-			}
+				if _, ok := s.ACP(s.AIDefaultAgent); !ok && s.AIDefaultAgent != "" && s.AIDefaultAgent != "builtin" {
+					all.names, all.ids = append(all.names, s.AIDefaultAgent), append(all.ids, s.AIDefaultAgent)
+				}
+				return all
+			}, func(all choices) {
+				var cur string
+				linked(&cur, func() string {
+					id := s.AIDefaultAgent
+					if cfg, ok := s.ACP(id); ok {
+						id = "acp:" + cfg.ID
+					}
+					return all.names[max(slices.Index(all.ids, id), 0)]
+				})
+				formSelect(&cur, all.names).Label(m.AiDefaultAgent()).Style(style.Width(180)).OnChange(func() {
+					if i := slices.Index(all.names, cur); i >= 0 {
+						s.AIDefaultAgent, *changed = all.ids[i], true
+					}
+				})
+			})
 		})
-		g.row(m.AiACP(), a.acpSummary(m), func() {
-			if pill(c, m.AiACPConfigure(), false, false, false) {
+		g.liveRow(m.AiACP(), func() string { return a.acpSummary(m) }, func() {
+			pill(m.AiACPConfigure(), false, false, false, func() {
 				a.openACP()
-			}
+			})
 		}, func() {
-			if len(a.settings.AIACPAgents) > 0 {
-				if icon := aibrands.Agent(a.settings.AIACPAgents[0].Agent); icon != nil {
-					brandImage(c, icon, 20)
-				}
-			}
+			show(func() bool { return len(a.settings.AIACPAgents) > 0 }, func() {
+				show(func() bool {
+					icon := aibrands.Agent(a.settings.AIACPAgents[0].Agent)
+					return icon != nil
+				}, func() {
+					anew(func() *aibrands.Icon { return aibrands.Agent(a.settings.AIACPAgents[0].Agent) }, func(icon *aibrands.Icon) {
+						brandImage(icon, 20)
+					})
+				})
+			})
 		})
 		g.row(m.AiContextLines(), "", func() {
-			if ui.NumberInput(c.Key("ailines"), &a.aiLines, 50, 2000, 10).Changed() {
+			formNumberInput(&a.aiLines, 50, 2000, 10, m.AiContextLines(), false, func() {
 				s.AIContextLines = int(a.aiLines)
 				*changed = true
-			}
+			})
 		})
 		g.row(m.AiMaxToolCalls(), m.AiMaxToolCallsNote(), func() {
-			in := formTextInput(c.Key("aicalls"), &a.aiCalls).Label(m.AiMaxToolCalls()).
-				Placeholder(strconv.Itoa(settings.DefaultMaxToolCalls)).Width(88)
-			if in.Changed() {
-				if v, ok := maxToolCallsValue(a.aiCalls); ok {
-					s.AIMaxToolCalls = v
-					*changed = true
+			in := formTextInput(&a.aiCalls).Placeholder(strconv.Itoa(settings.DefaultMaxToolCalls))
+			in.Label(m.AiMaxToolCalls()).Style(style.Width(88))
+			cur := func() string { return maxToolCallsText(s.AIMaxToolCalls) }
+			seeded(&a.aiCalls, cur)
+			settled(in, func() {
+				v, ok := maxToolCallsCommit(a.aiCalls)
+				if !ok {
+					a.aiCalls = cur()
+					return
 				}
-			}
+				a.aiCalls = maxToolCallsText(v)
+				if !sameIntPtr(s.AIMaxToolCalls, v) {
+					s.AIMaxToolCalls, *changed = v, true
+				}
+			}, func() bool { return a.aiCalls != cur() }, func() { a.aiCalls = cur() })
 		})
 		g.row(m.AiRequestTimeout(), m.AiRequestTimeoutNote(), func() {
-			if ui.NumberInput(c.Key("aiwait"), &a.aiWait, settings.AIRequestTimeoutMin, settings.AIRequestTimeoutMax, 10).Label(m.AiRequestTimeout()).Changed() {
+			formNumberInput(&a.aiWait, settings.AIRequestTimeoutMin, settings.AIRequestTimeoutMax, 10, m.AiRequestTimeout(), false, func() {
 				s.AIRequestTimeout = int(a.aiWait)
 				*changed = true
-			}
+			})
 		})
 		g.row(m.AiAuditDays(), "", func() {
-			if ui.NumberInput(c.Key("aidays"), &a.aiDays, 1, 3650, 1).Changed() {
+			formNumberInput(&a.aiDays, 1, 3650, 1, m.AiAuditDays(), false, func() {
 				s.AIAuditRetentionDays = int(a.aiDays)
 				*changed = true
-			}
+			})
 		})
 		g.row(m.AiRedact(), m.AiRedactNote(), func() {
-			on := s.AIRedact
-			if formSwitch(c.Key("airedact"), &on).Label(m.AiRedact()).Changed() {
+			var on bool
+			linked(&on, func() bool {
+				on := s.AIRedact
+				return on
+			})
+			formSwitch(&on).Label(m.AiRedact()).OnChange(func() {
 				s.AIRedact = on
 				*changed = true
-			}
+			})
 		})
 	})
-	a.settingsSection(c, tok, icons.InstallKey, m.AiConsentSection(), func(g *settingsGroup) {
-		if len(s.AIConsentHosts) == 0 {
-			ui.Row(c).MinHeight(44).Padding(8, 14).Children(func() {
-				ui.Text(c, m.AiConsentEmpty()).FontSize(theme.Body).TextColor(tok.TextMuted)
+	a.settingsSection(tok, icons.InstallKey, m.AiConsentSection(), func(g *settingsGroup) {
+		show(func() bool { return len(s.AIConsentHosts) == 0 }, func() {
+			ui.Row().Style(style.MinHeight(44), style.Padding(8, 14)).Children(func() {
+				ui.Text(m.AiConsentEmpty()).Style(style.FontSize(theme.Body), style.TextColor(tok.TextMuted))
 			})
-		}
-		for _, id := range s.AIConsentHosts {
-			id := id
-			label := id
-			if h, ok := a.host(id); ok {
-				label = h.Label()
-			}
-			g.row(label, "", func() {
-				if iconButton(c, "consent:"+id, icons.Delete, m.AiForgetConsent()) {
-					a.forgetConsent(id)
+		})
+		rows(func() []string { return s.AIConsentHosts }, func(_ int, id string) {
+			label := func() string {
+				label := id
+				if h, ok := a.host(id); ok {
+					label = h.Label()
 				}
+				return label
+			}
+			anew(label, func(v string) {
+				g.row(v, "", func() {
+					iconButton(icons.Delete, m.AiForgetConsent(), func() {
+						a.forgetConsent(id)
+					})
+				})
 			})
-		}
+		})
 	})
-	a.settingsSection(c, tok, icons.ModeAsk, m.AiPermissionSection(), func(g *settingsGroup) {
+	a.settingsSection(tok, icons.ModeAsk, m.AiPermissionSection(), func(g *settingsGroup) {
 		g.row(m.AiDefaultMode(), "", func() {
-			a.aiModeIdx = modeIndex(s.AIDefaultMode)
-			if formSegmented(c.Key("aimodedef"), &a.aiModeIdx, false, m.AiModeAsk(), m.AiModeReview(), m.AiModeFull()).Label(m.AiDefaultMode()).Changed() {
+			linked(&a.aiModeIdx, func() int { return modeIndex(s.AIDefaultMode) })
+			formSegmented(&a.aiModeIdx, false, m.AiModeAsk(), m.AiModeReview(), m.AiModeFull()).Label(m.AiDefaultMode()).OnChange(func() {
 				mode := []string{"ask", "review", "full"}[a.aiModeIdx]
 				if mode == "full" && a.settings.AIDefaultMode != "full" {
 					a.openFull("settings", 0)
@@ -200,47 +248,56 @@ func (a *App) aiSettings(c *ui.Context, m locales.Messages, tok theme.Tokens, s 
 					s.AIDefaultMode = mode
 					*changed = true
 				}
-			}
-		})
-		a.reviewSettings(c, m, g, s, changed)
-	})
-	a.settingsSection(c, tok, icons.Robot, m.AiProvidersSection(), func(g *settingsGroup) {
-		if len(s.AIProviders) == 0 {
-			ui.Row(c).MinHeight(44).Padding(8, 14).Children(func() {
-				ui.Text(c, m.AiNoProvider()).FontSize(theme.Body).TextColor(tok.TextMuted)
 			})
+		})
+		a.reviewSettings(m, g, s, changed)
+	})
+	a.settingsSection(tok, icons.Robot, m.AiProvidersSection(), func(g *settingsGroup) {
+		show(func() bool { return len(s.AIProviders) == 0 }, func() {
+			ui.Row().Style(style.MinHeight(44), style.Padding(8, 14)).Children(func() {
+				ui.Text(m.AiNoProvider()).Style(style.FontSize(theme.Body), style.TextColor(tok.TextMuted))
+			})
+		})
+		def := func() string {
+			def := s.AIDefaultProvider
+			if def == "" {
+				def = firstChat(s.AIProviders)
+			}
+			return def
 		}
-		def := s.AIDefaultProvider
-		if def == "" {
-			def = firstChat(s.AIProviders)
-		}
-		for _, p := range s.AIProviders {
-			p := p
+		rows(func() []settings.AIProvider { return s.AIProviders }, func(_ int, p settings.AIProvider) {
 			g.row(providerLabel(p), p.BaseURL, func() {
 				// The default shows a filled star; a star on another
 				// makes it the default.
-				star := IconButton{Icon: icons.Star, On: icons.StarOn, Label: m.AiSetDefaultProvider(), Active: p.ID == def, Disabled: !p.CanChat()}
-				if star.Active {
-					star.Label = m.AiDefaultProvider()
+				star := func() IconButton {
+					star := IconButton{Icon: icons.Star, On: icons.StarOn, Label: m.AiSetDefaultProvider(), Active: p.ID == def(), Disabled: !p.CanChat()}
+					if star.Active {
+						star.Label = m.AiDefaultProvider()
+					}
+					return star
 				}
-				if star.Clicked(c, "prov:def:"+p.ID) && !star.Active {
-					s.AIDefaultProvider = p.ID
-					*changed = true
-				}
-				if iconButton(c, "prov:edit:"+p.ID, icons.Edit, m.Edit()) {
+				liveIconButton(star, func() {
+					if !star().Active {
+						s.AIDefaultProvider = p.ID
+						*changed = true
+					}
+				})
+				iconButton(icons.Edit, m.Edit(), func() {
 					pp := p
 					a.openProvider(&pp)
-				}
-				if iconButton(c, "prov:del:"+p.ID, icons.Delete, m.Delete()) {
+				})
+				iconButton(icons.Delete, m.Delete(), func() {
 					a.provDeleteID, a.provDeleting = p.ID, true
-				}
-			}, func() { brandImage(c, aibrands.Provider(p), 20) })
-		}
+				})
+			}, func() {
+				brandImage(aibrands.Provider(p), 20)
+			})
+		})
 		g.divider()
-		ui.Row(c).Padding(8, 14).Children(func() {
-			if pill(c, m.AiAddProvider(), true, false, false) {
+		ui.Row().Style(style.Padding(8, 14)).Children(func() {
+			pill(m.AiAddProvider(), true, false, false, func() {
 				a.openProvider(nil)
-			}
+			})
 		})
 	})
 }
@@ -284,6 +341,7 @@ func (a *App) openProvider(p *settings.AIProvider) {
 		f.id, f.name, f.base, f.model = p.ID, p.Name, p.BaseURL, p.Model
 		f.format, f.models, f.legacy = formatIndex(p.Format), append([]string(nil), p.Models...), p.LegacyMaxTokens
 		f.proxy = p.Proxy
+		f.editModelDefaults(p.ModelDefaults)
 		if p.Temperature != nil {
 			f.useTemp, f.temp = true, *p.Temperature
 		}
@@ -314,167 +372,266 @@ func providerURLHint(format int) string {
 	return "https://api.openai.com/v1"
 }
 
-func (a *App) providerSheet(c *ui.Context, m locales.Messages, tok theme.Tokens) {
-	if a.prov == nil {
-		return
-	}
-	f := a.prov
-	title := m.AiAddProvider()
-	if !f.isNew {
-		title = m.AiEditProvider()
-	}
-	note := func(s string) { ui.Text(c, s).FontSize(theme.Caption).FillWidth().TextColor(tok.TextMuted) }
-	sheet(ui.Modal(c.Key("aiprov"), &a.provOpen, func() {
-		sheetScroll(ui.Scroll(c.Key("ap:scroll")).MaxHeight(640)).Children(func() {
-			ui.Column(c).Gap(theme.Space(3)).Width(460).Children(func() {
-				sheetTitle(c, title)
-				ui.Field(c, m.FieldName(), func() {
-					in := formTextInput(c.Key("ap:name"), &f.name).Label(m.FieldName()).Placeholder("OpenAI").AutoFocus()
-					f.hold.apply(c, f, in)
-				})
-				ui.Field(c, m.AiFormat(), func() {
-					oldFormat := f.format
-					if providerFormatControl(c.Key("ap:format"), m, &f.format).Changed() {
-						if strings.TrimSpace(f.base) == "" || strings.TrimSpace(f.base) == providerURLHint(oldFormat) {
-							f.base = providerURLHint(f.format)
-						}
-					}
-				})
-				typesafe := providerFormats[f.format] == settings.AIFormatTypeSafe
-				if typesafe {
-					note(m.AiTypeSafeNote())
+func (a *App) providerSheet(m locales.Messages, tok theme.Tokens) {
+	show(func() bool { return !(a.prov == nil) }, func() {
+		anew(func() *providerForm { return a.prov }, func(f *providerForm) {
+			title := func() string {
+				title := m.AiAddProvider()
+				if !f.isNew {
+					title = m.AiEditProvider()
 				}
-				ui.Field(c, m.AiProviderURL(), func() {
-					formTextInput(c.Key("ap:url"), &f.base).Label(m.AiProviderURL()).Placeholder(providerURLHint(f.format))
-				})
-				ui.Field(c, m.AiAPIKey(), func() {
-					hint := m.AiAPIKeyKeep()
-					if f.isNew {
-						hint = m.AiAPIKeyPlaceholder()
-					}
-					formTextInput(c.Key("ap:key"), &f.key).Password().Label(m.AiAPIKey()).Placeholder(hint)
-				})
-				note(m.AiAPIKeyNote())
-				ui.Field(c, m.FieldProxy(), func() {
-					a.proxySelect(c.Key("ap:proxy"), m, &f.proxy, proxyPick{system: true, owner: f,
-						leave: func() { a.provOpen = false },
-						back: func(id string) {
-							a.prov, a.provOpen = f, true
-							if id != "" {
-								f.proxy = id
+				return title
+			}
+			note := func(s string) {
+				ui.Text(s).Style(style.FontSize(theme.Caption), style.Width(style.Fill), style.TextColor(tok.TextMuted))
+			}
+			modal(&a.provOpen, func(panel ui.Element) {
+				sheet(panel, tok)
+				sheetScroll(ui.ScrollView().Key("ap:scroll").Style(style.MaxHeight(640))).Children(func() {
+					ui.Column().Style(style.Gap(theme.Space(3)), style.Width(460)).Children(func() {
+						anew(title, func(v string) {
+							sheetTitle(v)
+						})
+						ui.Field(m.FieldName(), func() {
+							in := formTextInput(&f.name).Placeholder("OpenAI").Label(m.FieldName()).AutoFocus()
+							f.hold.apply(f, in)
+						})
+						ui.Field(m.AiFormat(), func() {
+							format := f.format
+							providerFormatControl(m, &f.format, func() {
+								if base := strings.TrimSpace(f.base); base == "" || base == providerURLHint(format) {
+									f.base = providerURLHint(f.format)
+								}
+								format = f.format
+							})
+						})
+						typesafe := func() bool { return providerFormats[f.format] == settings.AIFormatTypeSafe }
+						show(typesafe, func() {
+							note(m.AiTypeSafeNote())
+						})
+						ui.Field(m.AiProviderURL(), func() {
+							formTextInput(&f.base).Placeholder(val(func() string { return providerURLHint(f.format) })).Label(m.AiProviderURL())
+						})
+						ui.Field(m.AiAPIKey(), func() {
+							hint := func() string {
+								hint := m.AiAPIKeyKeep()
+								if f.isNew {
+									hint = m.AiAPIKeyPlaceholder()
+								}
+								return hint
 							}
-						}})
-				})
-				note(m.ProxySystemNote())
-				ui.Field(c, m.AiDefaultModel(), func() {
-					ui.Row(c).Gap(theme.Space(2)).AlignItems(ui.Center).FillWidth().Children(func() {
-						models, hint := f.models, "gpt-5.1"
-						if typesafe {
-							models, hint = jevModels, settings.AIJevModel
-						}
-						brandImage(c, aibrands.Model(f.model, f.provider(f.id)), 16)
-						brandAutocomplete(c.Key("ap:model"), &f.model, models, f.provider(f.id)).Label(m.AiDefaultModel()).Placeholder(hint).Grow(1).MinWidth(0)
-						if (IconButton{Icon: icons.Refresh, Label: m.AiFetchModels(), Disabled: f.fetching}).Clicked(c, "ap:fetch") {
-							a.fetchModels()
-						}
+							formTextInput(&f.key).Password(true).Placeholder(val(hint)).Label(m.AiAPIKey())
+						})
+						note(m.AiAPIKeyNote())
+						ui.Field(m.FieldProxy(), func() {
+							a.proxySelect(m, &f.proxy, proxyPick{system: true, owner: f,
+								leave: func() { a.provOpen = false },
+								back: func(id string) {
+									a.prov, a.provOpen = f, true
+									if id != "" {
+										f.proxy = id
+									}
+								}})
+						})
+						note(m.ProxySystemNote())
+						ui.Field(m.AiDefaultModel(), func() {
+							ui.Row().Style(style.Gap(theme.Space(2)), style.Align(style.Center), style.Width(style.Fill)).Children(func() {
+								models := func() []string {
+									if typesafe() {
+										return jevModels
+									}
+									return f.models
+								}
+								hint := func() string {
+									if typesafe() {
+										return settings.AIJevModel
+									}
+									return "gpt-5.1"
+								}
+								anew(func() *aibrands.Icon { return aibrands.Model(f.model, f.provider(f.id)) }, func(v *aibrands.Icon) {
+									brandImage(v, 16)
+								})
+								anewValue(func() settings.AIProvider { return f.provider(f.id) }, func(v settings.AIProvider) {
+									brandAutocomplete(&f.model, models, v).Placeholder(val(hint)).Label(m.AiDefaultModel()).Style(style.Grow(1), style.MinWidth(0))
+								})
+								liveIconButton(func() IconButton {
+									return IconButton{Icon: icons.Refresh, Label: m.AiFetchModels(), Disabled: f.fetching}
+								}, func() {
+									a.fetchModels()
+								})
+							})
+						})
+						anew(func() int {
+							switch {
+							case f.fetching:
+								return 1
+							case f.fetchErr == "key":
+								return 2
+							case f.fetchErr != "":
+								return 3
+							case f.fetched >= 0:
+								return 4
+							default:
+								return 5
+							}
+						}, func(v int) {
+							switch v {
+							case 1: // f.fetching
+								note(m.AiFetchingModels())
+							case 2: // f.fetchErr == "key"
+								ui.Text(m.AiNoKey()).Style(style.FontSize(theme.Caption), style.TextColor(tok.Danger))
+							case 3: // f.fetchErr != ""
+								ui.Text(val(func() string { return m.AiFetchModelsFailed(f.fetchErr) })).Style(style.FontSize(theme.Caption), style.Width(style.Fill), style.TextColor(tok.Danger))
+							case 4: // f.fetched >= 0
+								anew(func() string { return m.AiFetchedModels(f.fetched) }, func(v string) {
+									note(v)
+								})
+							case 5: //
+								note(m.AiDefaultModelNote())
+							}
+						})
+						show(func() bool { return !typesafe() }, func() {
+							a.modelMetadataView(m, f)
+						})
+						ui.Collapsible(m.AiAdvanced(), bind(&f.advanced), func() {
+							a.providerAdvanced(m, tok, f)
+						}).Key("ap:adv")
+						show(func() bool { return f.discardsModels() }, func() {
+							var confirmed bool
+							linked(&confirmed, func() bool {
+								confirmed := f.discardConfirmed()
+								return confirmed
+							})
+							formCheckbox(&confirmed, m.AiMetaDiscard()).OnChange(func() {
+								f.meta.discardFor = nil
+								if confirmed {
+									key := f.modelKey()
+									f.meta.discardFor = &key
+								}
+							})
+						}, func() {
+							f.meta.discardFor = nil
+						})
+						show(func() bool { return f.warn != "" }, func() {
+							ui.Text(val(func() string { return f.warn })).Style(style.FontSize(theme.Footnote), style.Width(style.Fill), style.TextColor(tok.Warning))
+						})
+						show(func() bool { return f.err != "" }, func() {
+							ui.Text(val(func() string { return f.err })).Style(style.FontSize(theme.Footnote), style.Width(style.Fill), style.TextColor(tok.Danger))
+						})
+						show(func() bool { return f.test == "ok" }, func() {
+							ui.Text(m.AiTestOK()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.Success))
+						}, func() {
+							show(func() bool { return f.test == "key" }, func() {
+								ui.Text(m.AiNoKey()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.Danger))
+							}, func() {
+								show(func() bool { return f.test != "" }, func() {
+									ui.Text(val(func() string { return m.AiTestFail(f.test) })).Style(style.FontSize(theme.Footnote), style.Width(style.Fill), style.TextColor(tok.Danger))
+								})
+							})
+						})
+						ui.Row().Style(style.Gap(theme.Space(2))).Children(func() {
+							pill(m.AiTestConnection(), false, false, func() bool { return f.testing }, func() {
+								a.testProvider()
+							})
+							ui.Spacer()
+							pill(m.Cancel(), false, false, false, func() {
+								a.provOpen = false
+							})
+							pill(m.Save(), true, false, false, func() {
+								a.saveProvider(m)
+							})
+						})
 					})
 				})
-				switch {
-				case f.fetching:
-					note(m.AiFetchingModels())
-				case f.fetchErr == "key":
-					ui.Text(c, m.AiNoKey()).FontSize(theme.Caption).TextColor(tok.Danger)
-				case f.fetchErr != "":
-					ui.Text(c, m.AiFetchModelsFailed(f.fetchErr)).FontSize(theme.Caption).FillWidth().TextColor(tok.Danger)
-				case f.fetched >= 0:
-					note(m.AiFetchedModels(f.fetched))
-				default:
-					note(m.AiDefaultModelNote())
+			})
+			when(func() bool { return !a.provOpen && !a.proxyKeeps(f) }, func() {
+				if f.meta.cancel != nil {
+					f.meta.cancel()
 				}
-				ui.Collapsible(c.Key("ap:adv"), m.AiAdvanced(), &f.advanced, func() {
-					a.providerAdvanced(c, m, tok, f)
-				})
-				if f.warn != "" {
-					ui.Text(c, f.warn).FontSize(theme.Footnote).FillWidth().TextColor(tok.Warning)
-				}
-				if f.err != "" {
-					ui.Text(c, f.err).FontSize(theme.Footnote).FillWidth().TextColor(tok.Danger)
-				}
-				if f.test == "ok" {
-					ui.Text(c, m.AiTestOK()).FontSize(theme.Footnote).TextColor(tok.Success)
-				} else if f.test == "key" {
-					ui.Text(c, m.AiNoKey()).FontSize(theme.Footnote).TextColor(tok.Danger)
-				} else if f.test != "" {
-					ui.Text(c, m.AiTestFail(f.test)).FontSize(theme.Footnote).FillWidth().TextColor(tok.Danger)
-				}
-				ui.Row(c).Gap(theme.Space(2)).Children(func() {
-					if pill(c, m.AiTestConnection(), false, false, f.testing) {
-						a.testProvider()
-					}
-					ui.Spacer(c)
-					if pill(c, m.Cancel(), false, false, false) {
-						a.provOpen = false
-					}
-					if pill(c, m.Save(), true, false, false) {
-						a.saveProvider(m)
-					}
-				})
+				a.prov = nil
 			})
 		})
-	}), tok)
-	if !a.provOpen && !a.proxyKeeps(f) {
-		a.prov = nil
-	}
+	})
 }
 
 // providerAdvanced is the optional request parameters, each sent only
 // while ticked, and the custom headers.
-func (a *App) providerAdvanced(c *ui.Context, m locales.Messages, tok theme.Tokens, f *providerForm) {
-	anthropic := providerFormats[f.format] == settings.AIFormatAnthropic
+func (a *App) providerAdvanced(m locales.Messages, tok theme.Tokens, f *providerForm) {
+	anthropic := func() bool { return providerFormats[f.format] == settings.AIFormatAnthropic }
 	param := func(key, label string, on *bool, v *float64, lo, hi, step float64) {
-		ui.Row(c.Key(key)).Gap(theme.Space(3)).AlignItems(ui.Center).FillWidth().Children(func() {
-			formCheckbox(c.Key("on"), on, label).Width(180)
-			ui.NumberInput(c.Key("v"), v, lo, hi, step).Label(label).Disabled(!*on)
+		ui.Row().Key(key).Style(style.Gap(theme.Space(3)), style.Align(style.Center), style.Width(style.Fill)).Children(func() {
+			formCheckbox(on, label).Style(style.Width(180))
+			formNumberInput(v, lo, hi, step, label, val(func() bool { return !*on }), nil)
 		})
 	}
-	ui.Column(c).Gap(theme.Space(2)).FillWidth().Padding(theme.Space(2), 0, 0, 0).Children(func() {
+	ui.Column().Style(style.Gap(theme.Space(2)), style.Width(style.Fill), style.Padding(theme.Space(2), 0, 0, 0)).Children(func() {
 		// A decision model takes no sampling parameters.
-		if providerFormats[f.format] != settings.AIFormatTypeSafe {
-			ui.Text(c, m.AiParamsNote()).FontSize(theme.Caption).FillWidth().TextColor(tok.TextMuted)
-			hi := 2.0
-			if anthropic {
-				hi = 1
+		show(func() bool { return providerFormats[f.format] != settings.AIFormatTypeSafe }, func() {
+			note := func() string {
+				note := m.AiParamsNote()
+				if d := f.meta.drafts[f.modelKey()]; d != nil && d.useOutput {
+					note = m.AiMetaOverride()
+				}
+				return note
 			}
-			param("ap:temp", m.AiProviderTemp(), &f.useTemp, &f.temp, 0, hi, 0.1)
+			ui.Text(val(note)).Style(style.FontSize(theme.Caption), style.Width(style.Fill), style.TextColor(tok.TextMuted))
+			hi := func() float64 {
+				hi := 2.0
+				if anthropic() {
+					hi = 1
+				}
+				return hi
+			}
+			anew(hi, func(v float64) {
+				param("ap:temp", m.AiProviderTemp(), &f.useTemp, &f.temp, 0, v, 0.1)
+			})
 			param("ap:topp", m.AiProviderTopP(), &f.useTopP, &f.topP, 0, 1, 0.05)
 			param("ap:tok", m.AiProviderTokens(), &f.useTokens, &f.tokens, 1, settings.AIMaxTokensMax, 256)
-		}
-		switch providerFormats[f.format] {
-		case settings.AIFormatChat:
-			formCheckbox(c.Key("ap:legacy"), &f.legacy, m.AiLegacyTokens())
-		case settings.AIFormatAnthropic:
-			ui.Text(c, m.AiAnthropicTokensNote(strconv.Itoa(llm.AnthropicMaxTokens))).FontSize(theme.Caption).FillWidth().TextColor(tok.TextMuted)
-		}
-		ui.Field(c, m.AiHeaders(), func() {
-			formTextArea(c.Key("ap:hdr"), &f.headers).Label(m.AiHeaders()).FillWidth().Height(72).Placeholder("X-Title: SSHYard")
 		})
-		ui.Text(c, m.AiHeadersNote()).FontSize(theme.Caption).FillWidth().TextColor(tok.TextMuted)
+		anew(func() int {
+			switch providerFormats[f.format] {
+			case settings.AIFormatChat:
+				return 1
+			case settings.AIFormatAnthropic:
+				return 2
+			}
+			return 0
+		}, func(v int) {
+			switch v {
+			case 1: // settings.AIFormatChat
+				formCheckbox(&f.legacy, m.AiLegacyTokens())
+			case 2: // settings.AIFormatAnthropic
+				show(func() bool {
+					d := f.meta.drafts[f.modelKey()]
+					return d == nil || !d.useOutput
+				}, func() {
+					anew(func() *modelDraft { return f.meta.drafts[f.modelKey()] }, func(d *modelDraft) {
+						ui.Text(m.AiAnthropicTokensNote(strconv.Itoa(llm.AnthropicMaxTokens))).Style(style.FontSize(theme.Caption), style.Width(style.Fill), style.TextColor(tok.TextMuted))
+					})
+				})
+			}
+		})
+		ui.Field(m.AiHeaders(), func() {
+			formTextArea(&f.headers).Placeholder("X-Title: SSHYard").Label(m.AiHeaders()).Style(style.Width(style.Fill), style.Height(72))
+		})
+		ui.Text(m.AiHeadersNote()).Style(style.FontSize(theme.Caption), style.Width(style.Fill), style.TextColor(tok.TextMuted))
 	})
 }
 
-func (a *App) providerDelete(c *ui.Context, m locales.Messages) {
-	if !a.provDeleting {
-		return
-	}
-	name := a.provDeleteID
-	if p := a.providerByID(a.provDeleteID); p != nil && p.Name != "" {
-		name = p.Name
-	}
-	switch ui.AlertDialog(c, &a.provDeleting, m.Delete(), m.AiDeleteProviderConfirm(name), m.Cancel(), m.Delete()) {
-	case 1:
-		id := a.provDeleteID
-		a.runSecretAction(func() error { return a.deleteProvider(id) }, func(err error) { a.toastError(m.ErrGeneric(secretStoreErrorText(m, err))) })
-	}
+func (a *App) providerDelete(m locales.Messages) {
+	show(func() bool { return a.provDeleting }, func() {
+		name := func() string {
+			name := a.provDeleteID
+			if p := a.providerByID(a.provDeleteID); p != nil && p.Name != "" {
+				name = p.Name
+			}
+			return name
+		}
+		ask(&a.provDeleting, func() string { return m.Delete() }, func() string { return m.AiDeleteProviderConfirm(name()) }, ui.AlertButton{Label: m.Cancel()}, ui.AlertButton{Label: m.Delete(), OnClick: func() {
+			id := a.provDeleteID
+			a.runSecretAction(func() error { return a.deleteProvider(id) }, func(err error) { a.toastError(m.ErrGeneric(secretStoreErrorText(m, err))) })
+		}})
+	})
 }
 
 func (a *App) saveProvider(m locales.Messages) bool {
@@ -518,6 +675,15 @@ func (a *App) saveProvider(m locales.Messages) bool {
 		f.err = m.AiBadHeader()
 		return false
 	}
+	if f.discardsModels() && !f.discardConfirmed() {
+		f.err = m.AiMetaDiscard()
+		return false
+	}
+	defaults, invalid := f.modelDefaults()
+	if invalid != "" {
+		f.err = m.AiMetaInvalid(invalid)
+		return false
+	}
 	id := f.id
 	if id == "" {
 		id = newProviderID()
@@ -541,6 +707,7 @@ func (a *App) saveProvider(m locales.Messages) bool {
 		return false
 	}
 	p := f.provider(id)
+	p.ModelDefaults = defaults
 	p.Headers = hdr
 	s := a.settings
 	next := append([]settings.AIProvider{}, s.AIProviders...)
@@ -651,6 +818,9 @@ func (a *App) testProvider() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		err := cl.Test(ctx)
+		if err != nil {
+			a.logAIFailure("probe", &p, p.Model, err)
+		}
 		a.post(func() {
 			if a.prov != f {
 				return
@@ -695,22 +865,30 @@ func (a *App) fetchModels() {
 	p := f.provider(f.id)
 	p.Headers = hdr
 	cl := a.llmClient(p, key)
+	choice := f.modelKey()
 	f.fetching, f.fetchErr = true, ""
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		ids, err := cl.ListModels(ctx)
+		if err != nil {
+			a.logAIFailure("list_models", &p, "", err)
+		}
 		a.post(func() {
 			if a.prov != f {
 				return
 			}
 			f.fetching = false
+			current := f.modelKey()
+			if current.base != choice.base || current.format != choice.format {
+				return
+			}
 			if err != nil {
 				f.fetchErr = strings.ReplaceAll(err.Error(), key, "[redacted]")
 				return
 			}
 			f.models, f.fetched = ids, len(ids)
-			if strings.TrimSpace(f.model) == "" && len(ids) > 0 {
+			if current.id == "" && choice.id == "" && len(ids) > 0 {
 				f.model = ids[0]
 			}
 		})
@@ -773,29 +951,29 @@ func hostModeIndex(mode string) int {
 
 // aiHostFields is the host editor's AI section. A Telnet or serial
 // host, whose assistant has no files, has the mode only.
-func (a *App) aiHostFields(c *ui.Context, m locales.Messages, tok theme.Tokens, f *hostForm, files bool) {
-	ui.Collapsible(c.Key("f:ai"), m.AiSettings(), &f.aiOpen, func() {
-		ui.Column(c).Gap(8).FillWidth().Margin(8, 0, 0, 0).Children(func() {
-			ui.Text(c, m.AiHostMode()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-			if formSegmented(c.Key("f:aimode"), &f.aiIdx, false, m.AiModeInherit(), m.AiModeAsk(), m.AiModeReview(), m.AiModeFull()).Label(m.AiHostMode()).Changed() {
+func (a *App) aiHostFields(m locales.Messages, tok theme.Tokens, f *hostForm, files bool) {
+	ui.Collapsible(m.AiSettings(), bind(&f.aiOpen), func() {
+		ui.Column().Style(style.Gap(8), style.Width(style.Fill), style.Margin(8, 0, 0, 0)).Children(func() {
+			ui.Text(m.AiHostMode()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+			formSegmented(&f.aiIdx, false, m.AiModeInherit(), m.AiModeAsk(), m.AiModeReview(), m.AiModeFull()).Label(m.AiHostMode()).OnChange(func() {
 				if f.aiIdx == 3 && f.orig.AIPolicy.Mode != "full" && !f.fullOK {
 					f.aiIdx = f.aiPrev
 					a.openFull("host", 0)
 				} else {
 					f.aiPrev = f.aiIdx
 				}
-			}
+			})
 			if !files {
 				return
 			}
-			ui.Text(c, m.AiWritableRoots()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-			ui.Text(c, m.AiWritableRootsNote()).FontSize(theme.Caption).TextColor(tok.TextMuted)
-			formTextArea(c.Key("f:roots"), &f.roots).FillWidth().Height(64)
-			ui.Text(c, m.AiSensitive()).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-			ui.Text(c, m.AiSensitiveNote()).FontSize(theme.Caption).TextColor(tok.TextMuted)
-			formTextArea(c.Key("f:sens"), &f.sens).FillWidth().Height(64)
+			ui.Text(m.AiWritableRoots()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+			ui.Text(m.AiWritableRootsNote()).Style(style.FontSize(theme.Caption), style.TextColor(tok.TextMuted))
+			formTextArea(&f.roots).Style(style.Width(style.Fill), style.Height(64))
+			ui.Text(m.AiSensitive()).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+			ui.Text(m.AiSensitiveNote()).Style(style.FontSize(theme.Caption), style.TextColor(tok.TextMuted))
+			formTextArea(&f.sens).Style(style.Width(style.Fill), style.Height(64))
 		})
-	})
+	}).Key("f:ai")
 }
 
 // maxToolCallsValue reads the tool-call limit field: empty is the default
@@ -812,6 +990,41 @@ func maxToolCallsValue(text string) (*int, bool) {
 		return nil, false
 	}
 	return &n, true
+}
+
+// maxToolCallsCommit parses the field on Enter or blur: empty is the default
+// (nil), 0 is no limit, whole numbers above AIMaxToolCallsMax clamp to the cap,
+// and negative or non-integer text is rejected so the field restores its value.
+func maxToolCallsCommit(text string) (*int, bool) {
+	if v, ok := maxToolCallsValue(text); ok {
+		return v, true
+	}
+	trimmed := strings.TrimSpace(text)
+	n, err := strconv.Atoi(trimmed)
+	if (err == nil && n > settings.AIMaxToolCallsMax) || (errors.Is(err, strconv.ErrRange) && allDigits(strings.TrimPrefix(trimmed, "+"))) {
+		cap := settings.AIMaxToolCallsMax
+		return &cap, true
+	}
+	return nil, false
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func sameIntPtr(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // maxToolCallsText is the setting as the field shows it, empty when unset

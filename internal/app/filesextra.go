@@ -12,13 +12,18 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Licoy/sshyard/internal/fileicons"
 	"github.com/Licoy/sshyard/internal/icons"
 	"github.com/Licoy/sshyard/internal/sftpsvc"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/locales"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/crypto/ssh"
+	_ "golang.org/x/image/bmp"  // decodePreview
+	_ "golang.org/x/image/webp" // decodePreview, readBackground
 )
 
 // isImage reports whether e is a file the preview shows.
@@ -33,53 +38,181 @@ func isImage(e sftpsvc.Entry) bool {
 	return false
 }
 
-// fileWork is a compression or an extraction under way on a side, one at
+// fileWork is a compression, extraction or quick delete under way on a side, one at
 // a time per files pane.
 type fileWork struct {
+	deletion *quickDeleteProgress
+
 	remote, extract bool
 	name            string
 	cancel          context.CancelFunc
+	canceling       bool
+
+	started            time.Time
+	processing, docker bool
+	progress           sftpsvc.ArchiveProgress
+}
+
+type archiveResult struct {
+	name                 string
+	extract, unconfirmed bool
+	elapsed              time.Duration
+	err                  error
+}
+
+func (w *fileWork) requestCancel() {
+	if !w.canceling {
+		w.canceling = true
+		w.cancel()
+	}
+}
+
+func (fs *filesState) updateArchive(run *fileWork, p sftpsvc.ArchiveProgress) {
+	if fs.working != run {
+		return
+	}
+	// Even once canceled: the command may have been sent by then.
+	run.processing = true
+	if !run.canceling {
+		run.progress = p
+	}
+}
+
+func (fs *filesState) finishArchive(run *fileWork, err error, now time.Time) bool {
+	if fs.working != run {
+		return false
+	}
+	fs.working = nil
+	// Closing the SSH session does not prove the remote process ended.
+	fs.archiveResult = &archiveResult{name: run.name, extract: run.extract, elapsed: now.Sub(run.started), err: err,
+		unconfirmed: run.remote && !run.docker && run.processing && errors.Is(err, context.Canceled)}
+	return true
 }
 
 // workingView shows the compression or extraction under way, with a way
-// to cancel it.
-func (a *App) workingView(c *ui.Context, cn *conn, tok theme.Tokens, m locales.Messages) {
-	w := cn.fs.working
-	if w == nil {
-		return
+// to cancel it, then how it ended until dismissed.
+func (a *App) workingView(cn *conn, tok theme.Tokens, m locales.Messages) {
+	c := ui.Current()
+	type banner struct {
+		ic                      *icons.Icon
+		col                     style.Color
+		title, detail, current  string
+		elapsed                 time.Duration
+		working, busy, wrapping bool
 	}
-	text, ic := m.Compressing(shownName(w.name)), icons.Compress
-	if w.extract {
-		text, ic = m.Extracting(shownName(w.name)), icons.Extract
-	}
-	col := tok.Accent
-	ui.Row(c.Key("working")).FillWidth().Padding(6, 8, 6, 12).Gap(8).AlignItems(ui.Center).
-		Radius(theme.RadiusControl).Background(col.Alpha(0.12)).Border(1, col.Alpha(0.22)).Children(func() {
-		ui.Icon(c, ic.SVG).Size(14, 14).Shrink(0).TextColor(col)
-		ui.Text(c, text).FontSize(theme.Footnote).Grow(1).Shrink(1)
-		if pill(c, m.Cancel(), false, false, false) {
-			w.cancel()
-			cn.fs.working = nil
+	of := func(w *fileWork, r *archiveResult) (b banner) {
+		if w != nil {
+			b = banner{ic: icons.Compress, col: tok.Accent, title: m.Compressing(shownName(w.name)), elapsed: c.Now().Sub(w.started), working: true}
+			if w.extract {
+				b.title, b.ic = m.Extracting(shownName(w.name)), icons.Extract
+			}
+			switch {
+			case w.canceling:
+				b.detail = m.DockerArchiveCanceling()
+			case !w.processing:
+				b.detail = m.ArchivePreparing()
+			case w.remote:
+				b.detail = m.ArchiveWaiting()
+			default:
+				b.detail = m.ArchiveProcessed(strconv.Itoa(w.progress.Files), humanSize(w.progress.Bytes))
+				if w.progress.Name != "" {
+					b.current = m.ArchiveCurrent(shownName(w.progress.Name))
+				}
+			}
+			return b
 		}
+		name := shownName(r.name)
+		b.elapsed, b.wrapping = r.elapsed, r.unconfirmed
+		switch {
+		case r.unconfirmed:
+			b.title, b.col, b.ic = m.ArchiveStopUnknown(name), tok.Warning, icons.Warning
+		case errors.Is(r.err, context.Canceled):
+			b.title, b.col, b.ic = m.ArchiveCanceled(name), tok.TextMuted, icons.Close
+		case r.err != nil:
+			b.title, b.col, b.ic = m.ArchiveCompressFailed(name), tok.Danger, icons.Warning
+			if r.extract {
+				b.title = m.ArchiveExtractFailed(name)
+			}
+			// The side shows why (filesErr), masked in privacy mode.
+		default:
+			b.title, b.col, b.ic = m.ArchiveCompressed(name), tok.Success, icons.Check
+			if r.extract {
+				b.title = m.ArchiveExtracted(name)
+			}
+		}
+		return b
+	}
+	type work struct {
+		w *fileWork
+		r *archiveResult
+	}
+	on(func() work {
+		if cn.fs == nil {
+			return work{}
+		}
+		return work{cn.fs.working, cn.fs.archiveResult}
+	}, func(v work) {
+		if v.w == nil && v.r == nil {
+			return
+		}
+		get := computed(func() banner { return of(v.w, v.r) })
+		b := of(v.w, v.r)
+		ic, col := b.ic, b.col
+		if v.w != nil {
+			tick(func() time.Duration { return time.Second })
+		}
+		ui.Row().Style(style.Width(style.Fill), style.Padding(theme.Space(2)), style.Gap(theme.Space(2)), style.Align(style.Center), style.Radius(theme.RadiusControl), style.Background(col.Alpha(0.12)), style.BorderWidth(1), style.BorderColor(col.Alpha(0.22))).Children(func() {
+			ui.Icon(ic.SVG).Style(style.Width(theme.Space(4)), style.Height(theme.Space(4)), style.NoShrink(true), style.TextColor(col))
+			ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(theme.Space(1))).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Gap(theme.Space(2)), style.Align(style.Center)).Children(func() {
+					ui.Text(b.title).Style(style.FontSize(theme.Footnote), style.FontWeight(600), style.Grow(1), style.Shrink(1), style.MinWidth(0), style.SingleLine(!b.wrapping))
+					ui.Text(val(func() string {
+						if e := get().elapsed; e >= time.Second {
+							return m.ArchiveElapsed(shortDuration(e.Truncate(time.Second)))
+						}
+						return m.ArchiveElapsed("0:00")
+					})).Style(style.FontSize(theme.Caption), style.TextColor(tok.TextMuted), style.NoShrink(true))
+				})
+				show(func() bool { return get().detail != "" }, func() {
+					ui.Text(val(func() string { return get().detail })).Style(style.FontSize(theme.Footnote), style.TextColor(col))
+				})
+				show(func() bool { return get().current != "" }, func() {
+					ui.Text(val(func() string { return get().current })).Style(style.FontSize(theme.Caption), style.SingleLine(true), style.TextColor(tok.TextMuted))
+				})
+			})
+			if v.w != nil {
+				ui.Spinner().Style(style.Width(theme.Space(4)), style.Height(theme.Space(4)))
+				pill(m.Cancel(), false, false, func() bool { return v.w.canceling }, v.w.requestCancel)
+			} else {
+				IconButton{Icon: icons.Close, Label: m.Close(), Size: Small}.Show(func() { cn.fs.archiveResult = nil })
+			}
+		})
 	})
 }
 
 // startWork runs job, a compression or an extraction on a side, off the
-// UI thread. Once it is done, the side's folder dir lists again, with
-// made (what it made there) chosen; a failure shows on the side.
-func (a *App) startWork(cn *conn, w fileWork, dir, made string, job func(context.Context) error) {
+// UI thread; job reports its progress. Once it is done, the side's folder
+// dir lists again, with made (what it made there) chosen; a failure shows
+// on the side.
+func (a *App) startWork(cn *conn, w fileWork, dir, made string, job func(context.Context, func(sftpsvc.ArchiveProgress)) error) {
 	fs := cn.fs
 	ctx, cancel := context.WithCancel(context.Background())
 	w.cancel = cancel
+	w.started = time.Now()
+	w.docker = w.remote && cn.dockerTarget != nil
 	run := &w
 	fs.working = run
+	fs.archiveResult = nil
 	a.filesErr(cn, w.remote, nil)
 	go func() {
-		err := job(ctx)
+		err := job(ctx, func(p sftpsvc.ArchiveProgress) {
+			a.post(func() { fs.updateArchive(run, p) })
+		})
+		ended := time.Now()
 		cancel()
 		a.post(func() {
-			if fs.working == run {
-				fs.working = nil
+			if !fs.finishArchive(run, err, ended) {
+				return
 			}
 			if err != nil && !errors.Is(err, context.Canceled) {
 				a.filesErr(cn, w.remote, err)
@@ -168,51 +301,52 @@ func (a *App) askCompress(cn *conn, remote bool, es []sftpsvc.Entry, m locales.M
 	fs.compressOpen = true
 }
 
-func (a *App) compressView(c *ui.Context, cn *conn, tok theme.Tokens, m locales.Messages) {
-	fs := cn.fs
-	ask := fs.compress
-	if ask == nil {
-		return
-	}
-	sheet(ui.Modal(c.Key("compress"), &fs.compressOpen, func() {
-		ui.Column(c).Gap(14).Width(380).Children(func() {
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				softTile(c, icons.Compress, tok.Accent, 30)
-				ui.Text(c, m.CompressTitle()).FontSize(theme.Title3).FontWeight(600).Shrink(1)
+func (a *App) compressView(cn *conn, tok theme.Tokens, m locales.Messages) {
+	anew(func() *filesState { return cn.fs }, func(fs *filesState) {
+		anew(func() *compressAsk { return fs.compress }, func(ask *compressAsk) {
+			if ask == nil {
+				return
+			}
+			modal(&fs.compressOpen, func(panel ui.Element) {
+				sheet(panel, tok)
+				ui.Column().Style(style.Gap(14), style.Width(380)).Children(func() {
+					ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+						softTile(icons.Compress, tok.Accent, 30)
+						ui.Text(m.CompressTitle()).Style(style.FontSize(theme.Title3), style.FontWeight(600), style.Shrink(1))
+					})
+					submit := func() {
+						if err := a.compress(cn, ask, m); err != nil {
+							ask.err = err.Error()
+						} else {
+							fs.compressOpen = false
+						}
+					}
+					in := formTextInput(&ask.name).Placeholder(m.ArchiveName()).OnSubmit(submit).AutoFocus().Label(m.ArchiveName()).Style(style.Width(style.Fill))
+					a.compressHold.apply(ask, in)
+					was := sftpsvc.ArchiveFormat(ask.format)
+					formSegmented(&ask.format, false, "zip", "tar.gz").Label(m.ArchiveFormat()).OnChange(func() {
+						if base, ok := strings.CutSuffix(ask.name, was.Ext()); ok {
+							ask.name = base + sftpsvc.ArchiveFormat(ask.format).Ext()
+						}
+						was = sftpsvc.ArchiveFormat(ask.format)
+					})
+					show(func() bool { return ask.err != "" }, func() {
+						ui.Text(val(func() string { return m.ErrGeneric(securityText(m, ask.err)) })).Style(style.TextColor(tok.Danger), style.FontSize(theme.Footnote))
+					})
+					ui.Row().Style(style.Gap(8), style.Margin(4, 0, 0, 0)).Children(func() {
+						ui.Spacer()
+						pill(m.Cancel(), false, false, false, func() {
+							fs.compressOpen = false
+						})
+						pill(m.CompressTitle(), true, false, false, submit)
+					})
+				})
 			})
-			in := formTextInput(c.Key("archname"), &ask.name).AutoFocus().Label(m.ArchiveName()).Placeholder(m.ArchiveName()).FillWidth()
-			a.compressHold.apply(c, ask, in)
-			was := sftpsvc.ArchiveFormat(ask.format)
-			if formSegmented(c.Key("archfmt"), &ask.format, false, "zip", "tar.gz").Label(m.ArchiveFormat()).Changed() {
-				if base, ok := strings.CutSuffix(ask.name, was.Ext()); ok {
-					ask.name = base + sftpsvc.ArchiveFormat(ask.format).Ext()
-				}
-			}
-			if ask.err != "" {
-				ui.Text(c, m.ErrGeneric(securityText(m, ask.err))).TextColor(tok.Danger).FontSize(theme.Footnote)
-			}
-			submit := in.Submitted()
-			ui.Row(c).Gap(8).Margin(4, 0, 0, 0).Children(func() {
-				ui.Spacer(c)
-				if pill(c, m.Cancel(), false, false, false) {
-					fs.compressOpen = false
-				}
-				if pill(c, m.CompressTitle(), true, false, false) {
-					submit = true
-				}
+			when(func() bool { return !fs.compressOpen }, func() {
+				fs.compress = nil
 			})
-			if submit {
-				if err := a.compress(cn, ask, m); err != nil {
-					ask.err = err.Error()
-				} else {
-					fs.compressOpen = false
-				}
-			}
 		})
-	}), tok)
-	if !fs.compressOpen {
-		fs.compress = nil
-	}
+	})
 }
 
 // compress starts making the archive ask names, or says why it cannot.
@@ -227,18 +361,19 @@ func (a *App) compress(cn *conn, ask *compressAsk, m locales.Messages) error {
 	}
 	sd := fs.side(ask.remote)
 	exists := errors.New(m.ErrNameExists(name))
-	if slices.ContainsFunc(sd.entries, func(e sftpsvc.Entry) bool { return e.Name == name }) && sd.dir == ask.dir {
+	if slices.ContainsFunc(sd.listed, func(e sftpsvc.Entry) bool { return e.Name == name }) && sd.dir == ask.dir {
 		return exists
 	}
 	dir, names, f := ask.dir, ask.names, sftpsvc.ArchiveFormat(ask.format)
 	dst := sidePath(ask.remote, dir, name)
 	w := fileWork{remote: ask.remote, name: name}
 	if !ask.remote {
-		a.startWork(cn, w, dir, name, func(ctx context.Context) error {
+		a.startWork(cn, w, dir, name, func(ctx context.Context, report func(sftpsvc.ArchiveProgress)) error {
 			if sftpsvc.LocalExists(dst) {
 				return exists
 			}
-			return sftpsvc.CompressLocal(ctx, dir, names, dst, f)
+			report(sftpsvc.ArchiveProgress{})
+			return sftpsvc.CompressLocalWithProgress(ctx, dir, names, dst, f, report)
 		})
 		return nil
 	}
@@ -246,11 +381,19 @@ func (a *App) compress(cn *conn, ask *compressAsk, m locales.Messages) error {
 	if sc == nil || client == nil {
 		return errNotConnected
 	}
-	a.startWork(cn, w, dir, name, func(ctx context.Context) error {
+	a.startWork(cn, w, dir, name, func(ctx context.Context, report func(sftpsvc.ArchiveProgress)) error {
 		if sc.Exists(dst) {
 			return exists
 		}
-		err := runRemote(ctx, client, sftpsvc.CompressCommand(dir, names, dst, f))
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		cmd := sftpsvc.CompressCommand(dir, names, dst, f)
+		report(sftpsvc.ArchiveProgress{})
+		if cn.dockerTarget != nil {
+			return sc.ContainerArchive(ctx, cmd, dst)
+		}
+		err := runRemote(ctx, client, cmd)
 		if err != nil {
 			sc.Remove(dst) // what the command made of it
 		}
@@ -269,8 +412,8 @@ func (a *App) extract(cn *conn, remote bool, name string) {
 	sd := fs.side(remote)
 	dir := sd.dir
 	archive := sidePath(remote, dir, name)
-	taken := make(map[string]bool, len(sd.entries))
-	for _, e := range sd.entries {
+	taken := make(map[string]bool, len(sd.listed))
+	for _, e := range sd.listed {
 		taken[e.Name] = true
 	}
 	dst := sftpsvc.UniqueName(sidePath(remote, dir, sftpsvc.ArchiveBase(name)), remote, func(p string) bool {
@@ -282,11 +425,12 @@ func (a *App) extract(cn *conn, remote bool, name string) {
 	made := path.Base(filepath.ToSlash(dst))
 	w := fileWork{remote: remote, extract: true, name: name}
 	if !remote {
-		a.startWork(cn, w, dir, made, func(ctx context.Context) error {
+		a.startWork(cn, w, dir, made, func(ctx context.Context, report func(sftpsvc.ArchiveProgress)) error {
 			if err := os.Mkdir(dst, 0o755); err != nil {
 				return err
 			}
-			err := sftpsvc.ExtractLocal(ctx, archive, dst)
+			report(sftpsvc.ArchiveProgress{})
+			err := sftpsvc.ExtractLocalWithProgress(ctx, archive, dst, report)
 			if err != nil {
 				os.RemoveAll(dst)
 			}
@@ -299,13 +443,24 @@ func (a *App) extract(cn *conn, remote bool, name string) {
 		a.filesErr(cn, true, errNotConnected)
 		return
 	}
-	a.startWork(cn, w, dir, made, func(ctx context.Context) error {
+	a.startWork(cn, w, dir, made, func(ctx context.Context, report func(sftpsvc.ArchiveProgress)) error {
 		cmd, err := sftpsvc.ExtractCommand(archive, dst)
 		if err != nil {
 			return err
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if _, err := sc.Mkdir(dir, made); err != nil {
 			return err
+		}
+		if ctx.Err() != nil {
+			sc.Remove(dst)
+			return ctx.Err()
+		}
+		report(sftpsvc.ArchiveProgress{})
+		if cn.dockerTarget != nil {
+			return sc.ContainerArchive(ctx, cmd, dst)
 		}
 		if err = runRemote(ctx, client, cmd); err != nil {
 			sc.Remove(dst)
@@ -380,76 +535,101 @@ func (a *App) openInfo(cn *conn, remote bool, es []sftpsvc.Entry) {
 	}()
 }
 
-func (a *App) infoView(c *ui.Context, cn *conn, tok theme.Tokens, m locales.Messages) {
-	fs := cn.fs
-	info := fs.info
-	if info == nil {
-		return
-	}
-	es, one := info.es, len(info.es) == 1
-	title := m.ItemsCount(len(es))
-	if one {
-		title = shownName(es[0].Name)
-	}
-	sheet(ui.Modal(c.Key("info"), &fs.infoOpen, func() {
-		ui.Column(c).Gap(14).Width(400).Children(func() {
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				if one {
-					fileImage(c, entryIcon(es[0]), 30)
-				} else {
-					softTile(c, icons.Info, tok.Accent, 30)
+func (a *App) infoView(cn *conn, tok theme.Tokens, m locales.Messages) {
+	anew(func() *filesState { return cn.fs }, func(fs *filesState) {
+		anew(func() *infoAsk { return fs.info }, func(info *infoAsk) {
+			if info == nil {
+				return
+			}
+			es := func() []sftpsvc.Entry { return info.es }
+			one := func() bool { return len(info.es) == 1 }
+			title := func() string {
+				title := m.ItemsCount(len(es()))
+				if one() {
+					title = shownName(es()[0].Name)
 				}
-				ui.Text(c, title).FontSize(theme.Title3).FontWeight(600).Shrink(1).MinWidth(0).SingleLine()
-			})
-			ui.Column(c).Gap(8).FillWidth().Children(func() {
-				row := func(label, value string) {
-					ui.Row(c).Gap(12).AlignItems(ui.Start).FillWidth().Children(func() {
-						ui.Text(c, label).FontSize(theme.Footnote).TextColor(tok.TextMuted).Width(96).Shrink(0)
-						ui.Text(c, value).FontSize(theme.Footnote).Grow(1).Shrink(1).MinWidth(0).Selectable()
+				return title
+			}
+			modal(&fs.infoOpen, func(panel ui.Element) {
+				sheet(panel, tok)
+				ui.Column().Style(style.Gap(14), style.Width(400)).Children(func() {
+					ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+						show(one, func() {
+							anew(func() *fileicons.Icon { return entryIcon(es()[0]) }, func(v *fileicons.Icon) {
+								fileImage(v, 30)
+							})
+						}, func() {
+							softTile(icons.Info, tok.Accent, 30)
+						})
+						ui.Text(val(title)).Style(style.FontSize(theme.Title3), style.FontWeight(600), style.Shrink(1), style.MinWidth(0), style.SingleLine(true))
 					})
-				}
-				if one {
-					e := es[0]
-					kind := m.KindFile()
-					switch {
-					case e.IsDir:
-						kind = m.KindFolder()
-					case e.Mode&os.ModeSymlink != 0:
-						kind = m.KindLink()
-					}
-					row(m.InfoKind(), kind)
-				}
-				row(m.InfoWhere(), shownName(info.dir))
-				var size string
-				switch {
-				case info.counting:
-					size = m.InfoCounting()
-				case one && !es[0].IsDir:
-					size = m.InfoBytes(humanSize(info.size), strconv.FormatInt(info.size, 10))
-				default:
-					size = m.InfoFolderSize(humanSize(info.size), info.files)
-				}
-				row(m.ColSize(), size)
-				if one {
-					e := es[0]
-					row(m.ColModified(), e.ModTime.Format("2006-01-02 15:04:05"))
-					row(m.InfoPermissions(), e.Mode.String()+" ("+strconv.FormatUint(uint64(e.Mode.Perm()), 8)+")")
-				}
+					ui.Column().Style(style.Gap(8), style.Width(style.Fill)).Children(func() {
+						row := func(label, value string) {
+							ui.Row().Style(style.Gap(12), style.Align(style.Start), style.Width(style.Fill)).Children(func() {
+								ui.Text(label).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted), style.Width(96), style.NoShrink(true))
+								ui.Text(value).Style(style.FontSize(theme.Footnote), style.Grow(1), style.Shrink(1), style.MinWidth(0)).Selectable()
+							})
+						}
+						show(one, func() {
+							e := func() sftpsvc.Entry { return es()[0] }
+							kind := func() string {
+								kind := m.KindFile()
+								switch {
+								case e().IsDir:
+									kind = m.KindFolder()
+								case e().Mode&os.ModeSymlink != 0:
+									kind = m.KindLink()
+								}
+								return kind
+							}
+							anew(kind, func(v string) {
+								row(m.InfoKind(), v)
+							})
+						})
+						anew(func() string { return shownName(info.dir) }, func(v string) {
+							row(m.InfoWhere(), v)
+						})
+						size := func() string {
+							var size string
+							switch {
+							case info.counting:
+								size = m.InfoCounting()
+							case one() && !es()[0].IsDir:
+								size = m.InfoBytes(humanSize(info.size), strconv.FormatInt(info.size, 10))
+							default:
+								size = m.InfoFolderSize(humanSize(info.size), info.files)
+							}
+							return size
+						}
+						anew(size, func(v string) {
+							row(m.ColSize(), v)
+						})
+						show(one, func() {
+							e := func() sftpsvc.Entry { return es()[0] }
+							anew(func() string { return e().ModTime.Format("2006-01-02 15:04:05") }, func(v string) {
+								row(m.ColModified(), v)
+							})
+							anew(func() string { return e().Mode.String() + " (" + strconv.FormatUint(uint64(e().Mode.Perm()), 8) + ")" }, func(v string) {
+								row(m.InfoPermissions(), v)
+							})
+						})
+					})
+					ui.Row().Style(style.Gap(8), style.Margin(4, 0, 0, 0)).Children(func() {
+						ui.Spacer()
+						pill(m.Close(), true, false, false, func() {
+							fs.infoOpen = false
+						})
+					})
+				})
 			})
-			ui.Row(c).Gap(8).Margin(4, 0, 0, 0).Children(func() {
-				ui.Spacer(c)
-				if pill(c, m.Close(), true, false, false) {
-					fs.infoOpen = false
+			when(func() bool { return !fs.infoOpen }, func() {
+				if info.cancel != nil {
+					info.cancel()
 				}
+				fs.info = nil
 			})
 		})
-	}), tok)
-	if !fs.infoOpen {
-		if info.cancel != nil {
-			info.cancel()
-		}
-		fs.info = nil
-	}
+	})
 }
 
 // previewLimit is the largest image the preview reads, previewPixels
@@ -598,71 +778,84 @@ func (a *App) previewStep(cn *conn, d int) {
 	a.loadPreview(cn)
 }
 
-func (a *App) previewView(c *ui.Context, cn *conn, tok theme.Tokens, m locales.Messages) {
-	fs := cn.fs
-	p := fs.preview
-	if p == nil {
-		return
-	}
-	e := p.images[p.at]
-	ww, wh := c.Size()
-	w := min(max(ww-160, 320), 1100)
-	h := min(max(wh-240, 200), 760)
-	many := len(p.images) > 1
-	panel := sheet(ui.Modal(c.Key("preview"), &fs.previewOpen, func() {
-		ui.Column(c).Gap(12).Width(w).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-				softTile(c, icons.Image, tok.Accent, 26)
-				ui.Text(c, shownName(e.Name)).FontSize(theme.Body).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
-				if many {
-					ui.Text(c, m.PreviewOf(strconv.Itoa(p.at+1), strconv.Itoa(len(p.images)))).FontSize(theme.Footnote).TextColor(tok.TextMuted).SingleLine().Shrink(0)
-				}
-				ui.Spacer(c)
-				if many {
-					if (IconButton{Icon: icons.Previous, Label: m.PreviousImage()}).Clicked(c, "previmg") {
-						a.previewStep(cn, -1)
-					}
-					if (IconButton{Icon: icons.Next, Label: m.NextImage()}).Clicked(c, "nextimg") {
-						a.previewStep(cn, 1)
-					}
-				}
-				if (IconButton{Icon: icons.Close, Label: m.ClosePreview()}).Clicked(c, "closeimg") {
-					fs.previewOpen = false
-				}
-			})
-			ui.Box(c.Key("imgarea")).Width(w).Height(h).Radius(theme.RadiusControl).Background(tok.Canvas).Border(1, tok.Line).
-				Center().Clip().Children(func() {
-				switch {
-				case p.loading:
-					ui.Spinner(c)
-				case p.big || p.err != "":
-					msg := m.ImageTooLarge(humanSize(e.Size))
-					if !p.big {
-						msg = m.ImageFailed(securityText(m, p.err))
-					}
-					ui.Column(c).Gap(8).AlignItems(ui.Center).Padding(theme.Space(4)).Children(func() {
-						ui.Icon(c, icons.Warning.SVG).Size(22, 22).TextColor(tok.Warning)
-						ui.Text(c, msg).FontSize(theme.Footnote).TextColor(tok.TextMuted)
-					})
-				case p.bmp != nil:
-					ui.Image(c, p.bmp).Fill().Fit(ui.ScaleDown).Label(shownName(e.Name))
-				}
-			})
-			if p.bmp != nil {
-				bw, bh := p.bmp.Size()
-				ui.Text(c, m.ImageDims(strconv.Itoa(bw), strconv.Itoa(bh), humanSize(e.Size))).FontSize(theme.Footnote).TextColor(tok.TextMuted)
+func (a *App) previewView(cn *conn, tok theme.Tokens, m locales.Messages) {
+	c := ui.Current()
+	anew(func() *filesState { return cn.fs }, func(fs *filesState) {
+		anew(func() *previewState { return fs.preview }, func(p *previewState) {
+			if p == nil {
+				return
 			}
+			e := func() sftpsvc.Entry { return p.images[p.at] }
+			ww := func() float32 { return c.Size().Get().Width }
+			wh := func() float32 { return c.Size().Get().Height }
+			w := style.Width(func() style.Length { return style.Px(min(max(ww()-160, 320), 1100)) })
+			h := style.Height(func() style.Length { return style.Px(min(max(wh()-240, 200), 760)) })
+			many := func() bool { return len(p.images) > 1 }
+			modal(&fs.previewOpen, func(panel ui.Element) {
+				sheet(panel, tok)
+				panel.OverlayShortcut(0, ui.KeyLeft, func() { a.previewStep(cn, -1) }).OverlayShortcut(0, ui.KeyRight, func() { a.previewStep(cn, 1) })
+				ui.Column().Style(style.Gap(12), w).Children(func() {
+					ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Width(style.Fill)).Children(func() {
+						softTile(icons.Image, tok.Accent, 26)
+						ui.Text(val(func() string { return shownName(e().Name) })).Style(style.FontSize(theme.Body), style.FontWeight(600), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+						show(many, func() {
+							ui.Text(val(func() string { return m.PreviewOf(strconv.Itoa(p.at+1), strconv.Itoa(len(p.images))) })).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted), style.SingleLine(true), style.NoShrink(true))
+						})
+						ui.Spacer()
+						show(many, func() {
+							IconButton{Icon: icons.Previous, Label: m.PreviousImage()}.Show(func() {
+								a.previewStep(cn, -1)
+							})
+							IconButton{Icon: icons.Next, Label: m.NextImage()}.Show(func() {
+								a.previewStep(cn, 1)
+							})
+						})
+						IconButton{Icon: icons.Close, Label: m.ClosePreview()}.Show(func() {
+							fs.previewOpen = false
+						})
+					})
+					ui.Box().Key("imgarea").Style(w, h, style.Radius(theme.RadiusControl), style.Background(tok.Canvas), style.BorderWidth(1), style.BorderColor(tok.Line), style.Align(style.Center), style.Justify(style.Center), style.Overflow(style.Clip)).Children(func() {
+						anew(func() int {
+							switch {
+							case p.loading:
+								return 1
+							case p.big || p.err != "":
+								return 2
+							case p.bmp != nil:
+								return 3
+							}
+							return 0
+						}, func(v int) {
+							switch v {
+							case 1: // p.loading
+								ui.Spinner()
+							case 2: // p.big || p.err != ""
+								msg := func() string {
+									msg := m.ImageTooLarge(humanSize(e().Size))
+									if !p.big {
+										msg = m.ImageFailed(securityText(m, p.err))
+									}
+									return msg
+								}
+								ui.Column().Style(style.Gap(8), style.Align(style.Center), style.Padding(theme.Space(4))).Children(func() {
+									ui.Icon(icons.Warning.SVG).Style(style.Width(22), style.Height(22), style.TextColor(tok.Warning))
+									ui.Text(val(msg)).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+								})
+							case 3: // p.bmp != nil
+								ui.Image(picture(func() *ui.Bitmap { return p.bmp })).Fit(ui.ScaleDown).Style(style.Width(style.Fill), style.Height(style.Fill)).Label(val(func() string { return shownName(e().Name) }))
+							}
+						})
+					})
+					show(func() bool { return p.bmp != nil }, func() {
+						bw := func() int { v, _ := p.bmp.Size(); return v }
+						bh := func() int { _, v := p.bmp.Size(); return v }
+						ui.Text(val(func() string { return m.ImageDims(strconv.Itoa(bw()), strconv.Itoa(bh()), humanSize(e().Size)) })).Style(style.FontSize(theme.Footnote), style.TextColor(tok.TextMuted))
+					})
+				})
+			})
+			when(func() bool { return !fs.previewOpen }, func() {
+				fs.closePreview()
+			})
 		})
-	}), tok)
-	if many {
-		switch {
-		case panel.OverlayShortcut(0, ui.KeyLeft):
-			a.previewStep(cn, -1)
-		case panel.OverlayShortcut(0, ui.KeyRight):
-			a.previewStep(cn, 1)
-		}
-	}
-	if !fs.previewOpen {
-		fs.closePreview()
-	}
+	})
 }

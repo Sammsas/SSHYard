@@ -1,12 +1,14 @@
 package migration
 
 import (
+	"archive/zip"
 	"bytes"
 	"errors"
 	"io"
 	"io/fs"
 	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -18,28 +20,24 @@ const MaxEntries = 10000
 const MaxIssues = 10000
 const MaxBytes int64 = 32 << 20
 
-// Read accepts selected files or directories; symbolic links are never
-// followed. o says how an INI-style source's legacy files are decoded.
+// Read accepts selected files or directories. ServerBox takes one regular file.
+// Selected symbolic links are rejected. o controls decoding and decryption.
 func Read(source Source, paths []string, o Options) (Result, error) {
+	if source == ServerBox {
+		return readServerBox(paths, o.Password)
+	}
 	var result Result
 	var total int64
 	count := 0
 	issueTotal := 0
 	seen := map[string]bool{}
-	consume := func(path, group string) error {
-		if seen[path] {
-			return nil
-		}
-		seen[path] = true
+	consumeData := func(data []byte, path, group string, archived bool) error {
 		count++
-		if count > MaxFiles {
+		if count > MaxFiles || int64(len(data)) > MaxBytes-total {
 			return ErrTooLarge
 		}
-		data, err := readFile(path, MaxBytes-total)
-		if err != nil {
-			return err
-		}
 		total += int64(len(data))
+		var err error
 		if iniStyle(source) && legacy(data) {
 			var used Encoding
 			if data, used, err = legacyText(data, o); err != nil {
@@ -62,7 +60,13 @@ func Read(source Source, paths []string, o Options) (Result, error) {
 		}
 		for i := range r.Entries {
 			e := &r.Entries[i]
-			e.KeyPath = keyPath(e.KeyPath, path)
+			if archived {
+				// A backup names a key on the export machine. Let the user
+				// locate it instead of reading a path from the archive here.
+				e.KeyPathHint, e.KeyPath = e.KeyPath, ""
+			} else {
+				e.KeyPath = keyPath(e.KeyPath, path)
+			}
 			e.Group = strings.Trim(strings.Join([]string{group, e.Group}, "/"), "/")
 			validateEntry(e)
 		}
@@ -74,11 +78,95 @@ func Read(source Source, paths []string, o Options) (Result, error) {
 		result.Issues = append(result.Issues, r.Issues...)
 		return nil
 	}
+	consume := func(filename, group string) error {
+		if seen[filename] {
+			return nil
+		}
+		seen[filename] = true
+		data, err := readFile(filename, MaxBytes-total)
+		if err != nil {
+			return err
+		}
+		if source != Xshell || !strings.EqualFold(filepath.Ext(filename), ".xts") {
+			return consumeData(data, filename, group, false)
+		}
+		// Xshell exports are ZIP archives. Read sessions in memory; other
+		// clients' files, settings and encrypted key material are not imported.
+		total += int64(len(data))
+		archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			return ErrFormat
+		}
+		if len(archive.File) > MaxFiles {
+			return ErrTooLarge
+		}
+		for _, file := range archive.File {
+			if file.FileInfo().IsDir() || !strings.EqualFold(path.Ext(file.Name), ".xsh") {
+				continue
+			}
+			name := strings.ReplaceAll(file.Name, "\\", "/")
+			if !fs.ValidPath(name) || !file.Mode().IsRegular() {
+				return ErrFormat
+			}
+			if count >= MaxFiles || file.UncompressedSize64 > uint64(MaxBytes-total) {
+				return ErrTooLarge
+			}
+			reader, err := file.Open()
+			if err != nil {
+				return ErrFormat
+			}
+			session, err := io.ReadAll(io.LimitReader(reader, MaxBytes-total+1))
+			reader.Close()
+			if err != nil {
+				return ErrFormat
+			}
+			parts := strings.SplitN(name, "/", 2)
+			if len(parts) == 2 && strings.EqualFold(parts[0], "Xshell") {
+				name = parts[1]
+			}
+			sessionGroup := strings.Trim(strings.Join([]string{group, path.Dir(name)}, "/"), "/")
+			if path.Dir(name) == "." {
+				sessionGroup = group
+			}
+			if err := consumeData(session, name, sessionGroup, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for _, path := range paths {
 		if err := visitFiles(source, path, consume); err != nil {
 			return Result{}, err
 		}
 	}
+	return finishRead(result)
+}
+
+func readServerBox(paths []string, password string) (Result, error) {
+	if len(paths) != 1 {
+		return Result{}, ErrRead
+	}
+	data, err := readFile(paths[0], MaxBytes)
+	if err != nil {
+		return Result{}, err
+	}
+	result, err := parseServerBox(data, password)
+	if err != nil {
+		return Result{}, err
+	}
+	issues := len(result.Issues)
+	for i := range result.Entries {
+		entry := &result.Entries[i]
+		validateEntry(entry)
+		issues += len(entry.Issues)
+		if issues > MaxIssues {
+			return Result{}, ErrTooLarge
+		}
+	}
+	return finishRead(result)
+}
+
+func finishRead(result Result) (Result, error) {
 	resolveReferences(&result)
 	if migrationIssueCount(result) > MaxIssues {
 		return Result{}, ErrTooLarge
@@ -147,7 +235,7 @@ func visitFiles(source Source, path string, consume func(string, string) error) 
 // system's ANSI code page, decoded as Options say.
 func iniStyle(s Source) bool {
 	switch s {
-	case Xshell, MobaXterm, PuTTY, Remmina, MRemoteNG, WinSCP:
+	case Xshell, SecureCRT, MobaXterm, PuTTY, Remmina, MRemoteNG, WinSCP:
 		return true
 	}
 	return false
@@ -156,7 +244,9 @@ func acceptFile(s Source, name string) bool {
 	ext := strings.ToLower(filepath.Ext(name))
 	switch s {
 	case Xshell:
-		return ext == ".xsh"
+		return ext == ".xsh" || ext == ".xts"
+	case SecureCRT:
+		return ext == ".ini"
 	case MobaXterm:
 		return ext == ".mxtsessions" || ext == ".ini"
 	case PuTTY:
@@ -187,6 +277,8 @@ func parseData(s Source, data []byte, name string) (Result, error) {
 	switch s {
 	case Xshell:
 		return parseXshell(data, name)
+	case SecureCRT:
+		return parseSecureCRT(data, name)
 	case MobaXterm:
 		return parseMobaXterm(data, name)
 	case PuTTY:

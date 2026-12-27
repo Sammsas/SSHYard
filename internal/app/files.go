@@ -22,45 +22,42 @@ import (
 	"github.com/Licoy/sshyard/internal/sftpsvc"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/locales"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // sideList is what each side of a files pane lists: its folder, the
-// entries in it, those chosen, by name, and the row last chosen (sel),
-// which the keys move from.
+// entries in it, those chosen, by name, and the one last chosen (cursor,
+// "" for none), which the keys move from.
 type sideList struct {
-	dir     string
-	entries []sftpsvc.Entry
-	sel     int
-	chosen  ui.Selection[string]
-	list    ui.ListState
+	dir        string
+	entries    []sftpsvc.Entry
+	showHidden bool
+	cursor     string
+	chosen     *ui.Set[string]
+	// columns are the widths and the order the user gave the columns.
+	columns *ui.Signal[ui.TableLayout]
 	// listed are the entries as the folder listed them, folders first by
-	// name. entries are them in the order sorted says, which follows sort,
-	// the table's: a click on a column's header sorts by it, another
-	// reverses it and a third goes back to the order listed (resort).
+	// name. entries are the visible ones in sorted order. Clicking a
+	// column sorts by it, reverses the order, then restores the listing order.
 	listed       []sftpsvc.Entry
 	sort, sorted ui.SortOrder
 	// reveal is the name chosen once the folder lists, for an entry gone
-	// to from the breadcrumbs.
-	reveal string
-	// rows are where the rows showed in the last frame, for the row a
-	// right-click is on.
-	rows []rowMark
+	// to from the breadcrumbs, and scrollTo the one then scrolled to.
+	reveal, scrollTo string
 	// refocus gives the rows the keys back as their menu closes.
 	refocus bool
-	// width is the table's width in the last frame, which the columns it
-	// shows follow.
-	width float32
+	// cols are the columns the table shows (tableColumns).
+	cols []string
 	// sizes are the sizes of folders here calculated on request, by name.
 	sizes map[string]*dirSize
 	// typing shows a field to type a path in place of the breadcrumbs,
 	// typed its text; typings counts the times it opened, which keys the
-	// field, and typeFocus is whether it had the focus in the last frame.
-	typing    bool
-	typed     string
-	typings   int
-	typeFocus bool
-	typeHold  focusHold
+	// field.
+	typing   bool
+	typed    string
+	typings  int
+	typeHold focusHold
 	// search, while set, shows in place of the rows; searches counts the
 	// times it opened, which keys its field.
 	search   *fileSearch
@@ -84,13 +81,6 @@ func (sd *sideList) dropSizes() {
 	sd.sizes = nil
 }
 
-// rowMark is where a row of a side showed: its entry's name and the top
-// and bottom of its name, in the window's DIPs.
-type rowMark struct {
-	name        string
-	top, bottom float32
-}
-
 // show lists es as the side's folder dir. The entries chosen stay chosen
 // in the folder they were chosen in, while they are there; reveal, when
 // set, is chosen instead.
@@ -98,23 +88,30 @@ func (sd *sideList) show(dir string, es []sftpsvc.Entry) {
 	if dir != sd.dir {
 		sd.chosen.Clear()
 		sd.dropSizes()
-	} else {
-		there := make(map[string]bool, len(es))
-		for _, e := range es {
-			there[e.Name] = true
-		}
-		for name := range sd.chosen.All() {
-			if !there[name] {
-				sd.chosen.Remove(name)
-			}
-		}
 	}
-	sd.dir, sd.listed, sd.entries, sd.sel = dir, es, sortedEntries(es, sd.sorted), -1
+	sd.dir, sd.listed, sd.cursor = dir, es, ""
+	sd.refreshEntries()
 	if name := sd.reveal; name != "" {
 		sd.reveal = ""
 		if i := slices.IndexFunc(sd.entries, func(e sftpsvc.Entry) bool { return e.Name == name }); i >= 0 {
 			sd.only(i)
-			sd.list.ScrollTo(i, ui.Center)
+			sd.scrollTo = name
+		}
+	}
+}
+
+func (sd *sideList) refreshEntries() {
+	sd.entries = sortedEntries(visibleEntries(sd.listed, sd.showHidden), sd.sorted)
+	if sd.chosen.Len() == 0 {
+		return
+	}
+	there := make(map[string]bool, len(sd.entries))
+	for _, e := range sd.entries {
+		there[e.Name] = true
+	}
+	for _, name := range sd.chosen.Keys() {
+		if !there[name] {
+			sd.chosen.Delete(name)
 		}
 	}
 }
@@ -130,13 +127,41 @@ func (sd *sideList) resort() {
 		sd.sort = ui.SortOrder{} // the third click
 	}
 	sd.sorted = sd.sort
-	name := ""
-	if e, ok := selected(sd.sel, sd.entries); ok {
-		name = e.Name
+	sd.entries = sortedEntries(visibleEntries(sd.listed, sd.showHidden), sd.sorted)
+}
+
+// sel is the row last chosen, -1 for none.
+func (sd *sideList) sel() int {
+	if sd.cursor == "" {
+		return -1
 	}
-	sd.entries = sortedEntries(sd.listed, sd.sorted)
-	if name != "" {
-		sd.sel = slices.IndexFunc(sd.entries, func(e sftpsvc.Entry) bool { return e.Name == name })
+	return slices.IndexFunc(sd.entries, func(e sftpsvc.Entry) bool { return e.Name == sd.cursor })
+}
+
+// unchoose chooses no row.
+func (sd *sideList) unchoose() {
+	sd.chosen.Clear()
+	sd.cursor = ""
+}
+
+func visibleEntries(es []sftpsvc.Entry, showHidden bool) []sftpsvc.Entry {
+	if showHidden {
+		return es
+	}
+	return slices.DeleteFunc(slices.Clone(es), sftpsvc.Entry.IsHidden)
+}
+
+func (sd *sideList) setShowHidden(show bool) {
+	if sd.showHidden == show {
+		return
+	}
+	sd.showHidden = show
+	sd.refreshEntries()
+	if sd.sel() < 0 {
+		sd.cursor = ""
+	}
+	if sd.search != nil {
+		sd.search.clear()
 	}
 }
 
@@ -176,11 +201,11 @@ func sortedEntries(es []sftpsvc.Entry, o ui.SortOrder) []sftpsvc.Entry {
 
 // only chooses row i alone.
 func (sd *sideList) only(i int) {
-	sd.chosen.Clear()
+	sd.unchoose()
 	if i >= 0 && i < len(sd.entries) {
-		sd.chosen.Add(sd.entries[i].Name)
+		sd.cursor = sd.entries[i].Name
+		sd.chosen.Add(sd.cursor)
 	}
-	sd.sel = i
 }
 
 // picked are the entries chosen, in the order the side lists them.
@@ -206,29 +231,16 @@ func (sd *sideList) paths(remote bool, es []sftpsvc.Entry) []string {
 	return out
 }
 
-// rowAt is the entry of the row at the window's y, from where the rows
-// showed in the last frame: the row whose name is nearest, within the
-// room around a name in its row.
-func (sd *sideList) rowAt(y float32) (string, bool) {
-	const room = 8
-	best, dist := "", float32(room+1)
-	for _, r := range sd.rows {
-		d := max(r.top-y, y-r.bottom, 0)
-		if d < dist {
-			best, dist = r.name, d
-		}
-	}
-	return best, dist <= room
-}
-
 // remoteSide is the remote half of a files pane, on its SFTP client.
 type remoteSide struct {
 	sideList
 	client   *sftpsvc.Client
 	home     string // the server's home folder, once connected
+	start    string // the folder to open on, "~" under home; "" for the host's
 	connects int    // the connection the client is on
 	opening  bool
 	err      string
+	openErr  error // container open failed; wait for refresh or a new connection
 	// listErr says err came from listing this side. A list that works
 	// clears only that, so a plan or transfer error survives the refresh
 	// a finished transfer triggers in the same frame.
@@ -305,14 +317,29 @@ type localSide struct {
 	// shortcut: it also stays across a later folder change, until the next plan, delete, or reconnect.
 	listErr bool
 	loaded  bool
+	// drivesView is set when the local side is at the Windows "This PC"
+	// logical drives list rather than inside a concrete folder.
+	drivesView    bool
+	drives        []sftpsvc.Drive
+	drivesAt      time.Time
+	drivesLoading bool
+	driveSeq      int
+	driveCancel   context.CancelFunc
+	// driveSel is the root of the drive chosen, "" for none.
+	driveSel     string
+	driveColumns *ui.Signal[ui.TableLayout]
+	driveCols    []string
 }
 
 // filesState is what a files pane keeps: both sides, its transfers and
 // its dialogs. Each files pane has its own.
 type filesState struct {
-	remote    remoteSide
-	local     localSide
-	transfers *sftpsvc.Transfers
+	remote      remoteSide
+	local       localSide
+	localActive bool
+	transfers   *sftpsvc.Transfers
+	// zoomWheel zooms the rows with the wheel and pinches (filesZoomInput).
+	zoomWheel wheelZoom
 	// ask is the open name or mode dialog (new folder or file, rename,
 	// permissions), del the delete confirmation, conflict the same-name
 	// dialog of a transfer being planned.
@@ -322,16 +349,26 @@ type filesState struct {
 	delOpen      bool
 	conflict     *conflictAsk
 	conflictOpen bool
+	compare      *compareAsk
+	// unsafeDst confirms uploading or copying into world-writable non-sticky
+	// remote folders (such as 0777); trustedUnsafeDirs remembers folders
+	// approved for this pane's session.
+	unsafeDst         *unsafeDstAsk
+	unsafeDstOpen     bool
+	trustedUnsafeDirs map[string]bool
 	// open confirms opening a large file in the editor
 	open     *openAsk
 	openOpen bool
-	// with asks how to open a file the app does not show; opens are
-	// remote files downloading to open in another app, and copies the
-	// copies they open.
-	with     *withAsk
-	withOpen bool
-	opens    []pendingOpen
-	copies   localCopies
+	// with asks how to open a file and copies holds its local working copies.
+	with           *withAsk
+	withOpen       bool
+	copies         localCopies
+	edits          []*extEdit
+	extWatchCancel context.CancelFunc
+	extWatchScan   chan []extPoll
+	extCloseAsk    bool
+	extView        extView
+	extCloseDo     func()
 	// names are the server's user and group names, by ID, once read.
 	names *idNames
 	// skipped is what the last download planned left out, shown until
@@ -341,6 +378,10 @@ type filesState struct {
 	// skippedCopy says skipped is from a copy from another server (or
 	// folder of this one) rather than a download.
 	skippedCopy bool
+	// uploadSkipped holds the relative paths filtered out by the last upload plan.
+	uploadSkipped []string
+	// uploadSkippedOpen says the upload's notice lists what it left out.
+	uploadSkippedOpen bool
 	// planning is the transfer being planned, until it is ready, fails or
 	// is canceled (a newer one cancels it too).
 	planning *planRun
@@ -357,20 +398,20 @@ type filesState struct {
 	snippetOpen    bool
 	// queueOpen is the transfers sheet, queue its list.
 	queueOpen bool
-	queue     ui.ListState
 	// done is how many transfers were done when the sides were last
 	// listed again for them, at refreshed.
 	done      int
 	refreshed time.Time
 	// working is the compression or extraction under way; compress,
 	// info and preview are their dialogs.
-	working      *fileWork
-	compress     *compressAsk
-	compressOpen bool
-	info         *infoAsk
-	infoOpen     bool
-	preview      *previewState
-	previewOpen  bool
+	working       *fileWork
+	archiveResult *archiveResult
+	compress      *compressAsk
+	compressOpen  bool
+	info          *infoAsk
+	infoOpen      bool
+	preview       *previewState
+	previewOpen   bool
 	// crumbHover is the crumb the pointer rests on, since crumbSince;
 	// crumbLeft when it left the crumb whose menu shows and the menu;
 	// crumbHold a crumb clicked, which shows no menu until left. peek is
@@ -380,27 +421,24 @@ type filesState struct {
 	crumbLeft  time.Time
 	crumbHold  string
 	peek       peekList
-	// opening is set, per side (local, remote), from a double click on a
-	// chosen row's name, which opens on the press, to its release, whose
-	// click is not a choice in the folder just opened.
-	opening [2]bool
 	// pub is the SFTP client for the transfers, which run off the UI
 	// thread.
 	pub struct {
 		sync.Mutex
 		client   *sftpsvc.Client
 		connects int
+		err      error
 	}
 }
 
 func newFilesState(onChange func()) *filesState {
 	fs := &filesState{transfers: &sftpsvc.Transfers{OnChange: onChange}}
 	for _, sd := range []*sideList{&fs.remote.sideList, &fs.local.sideList} {
-		sd.sel = -1
-		sd.list.Selected, sd.list.Selection = &sd.sel, &sd.chosen
-		sd.list.DragSelect, sd.list.RoundRows = true, true
-		sd.list.Sort = &sd.sort
+		sd.showHidden = true
+		sd.chosen = ui.NewSet[string]()
+		sd.columns = ui.NewSignalFunc(ui.TableLayout{}, ui.TableLayout.Equal)
 	}
+	fs.local.driveColumns = ui.NewSignalFunc(ui.TableLayout{}, ui.TableLayout.Equal)
 	return fs
 }
 
@@ -413,16 +451,25 @@ func (fs *filesState) side(remote bool) *sideList {
 }
 
 func (fs *filesState) close() {
+	fs.cancelCompare()
+	if fs.planning != nil {
+		fs.planning.cancel()
+		fs.planning = nil
+	}
+	fs.stopExternalEdits()
 	fs.transfers.CancelAll()
 	if fs.working != nil {
 		fs.working.cancel()
+		fs.working = nil
 	}
+	fs.archiveResult = nil
 	if fs.info != nil && fs.info.cancel != nil {
 		fs.info.cancel()
 	}
 	fs.closePreview()
 	fs.remote.dropSizes()
 	fs.local.dropSizes()
+	fs.local.stopDrives()
 	fs.remote.closeSearch()
 	fs.local.closeSearch()
 	fs.copies.close()
@@ -435,9 +482,9 @@ func (fs *filesState) close() {
 }
 
 // publish makes c the client transfers use.
-func (fs *filesState) publish(c *sftpsvc.Client, connects int) {
+func (fs *filesState) publish(c *sftpsvc.Client, connects int, err error) {
 	fs.pub.Lock()
-	fs.pub.client, fs.pub.connects = c, connects
+	fs.pub.client, fs.pub.connects, fs.pub.err = c, connects, err
 	fs.pub.Unlock()
 }
 
@@ -456,10 +503,10 @@ func (a *App) transferClient(cn *conn) func(context.Context) (*sftpsvc.Client, e
 				return nil, errors.New("sftp: " + st.State.String())
 			}
 			cn.fs.pub.Lock()
-			c, n := cn.fs.pub.client, cn.fs.pub.connects
+			c, n, err := cn.fs.pub.client, cn.fs.pub.connects, cn.fs.pub.err
 			cn.fs.pub.Unlock()
-			if c != nil && st.State == session.Connected && n == st.Connects {
-				return c, nil
+			if (c != nil || err != nil) && st.State == session.Connected && n == st.Connects {
+				return c, err
 			}
 			if st.State == session.Connected {
 				// the pane may not be showing, to open SFTP itself
@@ -491,16 +538,21 @@ func (a *App) ensureSFTP(cn *conn) {
 	s := &cn.fs.remote
 	st := cn.s.Status()
 	h := a.liveHost(cn.host)
-	sudo := h.SFTPSudo && h.SSH()
+	target := cn.dockerTarget
+	sudo := target == nil && h.SFTPSudo && h.SSH()
 	proto := filesProtocol(h.FileProtocol)
-	if st.State != session.Connected || s.opening || (s.client != nil && s.connects == st.Connects && s.client.Sudo() == sudo && (sudo || s.client.Protocol() == proto)) {
+	if st.State != session.Connected || s.opening {
+		return
+	}
+	if s.connects == st.Connects && (s.openErr != nil || s.client != nil &&
+		(target != nil || s.client.Sudo() == sudo && (sudo || s.client.Protocol() == proto))) {
 		return
 	}
 	if sudo && s.sudoHeld && s.client == nil && s.connects == st.Connects {
 		return
 	}
 	if s.client != nil {
-		cn.fs.publish(nil, 0)
+		cn.fs.publish(nil, 0, nil)
 		s.client.Close()
 		s.client = nil
 	}
@@ -510,23 +562,35 @@ func (a *App) ensureSFTP(cn *conn) {
 	if client == nil {
 		return
 	}
-	s.opening, s.err, s.listErr = true, "", false
+	s.opening, s.err, s.listErr, s.openErr = true, "", false, nil
 	connects := st.Connects
-	dir, start := s.dir, cn.host.RemoteDir
+	dir, start, asked := s.dir, cn.host.RemoteDir, s.start != ""
+	if asked {
+		start = s.start
+	}
+	if target != nil {
+		start = ""
+	}
 	go func() {
 		var c *sftpsvc.Client
 		var err error
 		var pass string
 		var typed bool
-		if sudo {
+		switch {
+		case target != nil:
+			ctx, cancel := context.WithTimeout(context.Background(), dockerTimeout)
+			c, err = sftpsvc.NewContainer(ctx, client, target.command, target.id)
+			cancel()
+		case sudo:
 			pass, typed = a.sudoPassword(h)
 			c, err = sftpsvc.NewSudo(context.Background(), client, pass)
-		} else {
+		default:
 			c, err = sftpsvc.NewProtocol(context.Background(), client, proto)
 		}
 		var home string
 		var es []sftpsvc.Entry
 		var un []sftpsvc.Unfinished
+		var startErr error
 		if err == nil {
 			home, err = c.Home()
 		}
@@ -537,6 +601,9 @@ func (a *App) ensureSFTP(cn *conn) {
 			if es, un, err = c.ListUnfinished(d); err == nil {
 				dir, listed = d, true
 			} else {
+				if asked {
+					startErr = err
+				}
 				err = nil
 			}
 		}
@@ -548,12 +615,22 @@ func (a *App) ensureSFTP(cn *conn) {
 		}
 		a.post(func() {
 			s.opening = false
+			if a.conns[cn.id] != cn || cn.s.Client() != client || cn.s.Status().Connects != connects {
+				if c != nil {
+					c.Close()
+				}
+				return
+			}
 			if err != nil {
 				s.err, s.listErr = err.Error(), true
 				if c != nil {
 					c.Close()
 				}
 				s.connects = connects
+				if target != nil {
+					s.openErr = err
+					cn.fs.publish(nil, connects, err)
+				}
 				if errors.Is(err, sftpsvc.ErrSudo) || errors.Is(err, sftpsvc.ErrSudoPassword) {
 					a.sudoFailed(cn, h, err, pass != "", typed)
 				}
@@ -564,7 +641,11 @@ func (a *App) ensureSFTP(cn *conn) {
 			s.listSeq++
 			s.cache = []dirListing{{dir: dir, entries: es, unfinished: un}}
 			s.show(dir, es)
-			cn.fs.publish(c, connects)
+			s.start = ""
+			if startErr != nil {
+				s.err, s.listErr = startErr.Error(), true
+			}
+			cn.fs.publish(c, connects, nil)
 			if cn.kind == layout.Files {
 				a.readNames(cn, c)
 			}
@@ -611,7 +692,7 @@ func (a *App) listRemote(s *remoteSide, dir string) {
 		name := s.reveal
 		s.unfinished = l.unfinished
 		s.show(dir, l.entries)
-		if name != "" && s.sel < 0 {
+		if name != "" && s.sel() < 0 {
 			// Not there yet: maybe in the listing to come.
 			s.reveal = name
 		}
@@ -672,21 +753,62 @@ func localStart(home, dir string) string {
 }
 
 // listLocalFirst lists the local side of the files pane cn for the first
-// time: in its host's LocalDir, or home when that cannot be listed.
+// time: in its host's LocalDir, else the folder last gone to in any files
+// pane, else the download folder, passing over those unset or unavailable.
 func (a *App) listLocalFirst(cn *conn) {
 	l := &cn.fs.local
-	if l.dir == "" && cn.host.LocalDir != "" {
-		dir := localStart(a.localHome(), cn.host.LocalDir)
-		if es, err := sftpsvc.ListLocal(dir); err == nil {
-			l.loaded = true
-			l.show(dir, es)
-			return
-		}
+	if l.dir != "" {
+		a.showLocal(l, l.dir)
+		return
 	}
-	a.listLocal(l, l.dir)
+	start := func(dir string) bool {
+		es, err := sftpsvc.ListLocal(dir)
+		if err != nil {
+			return false
+		}
+		l.loaded = true
+		l.show(dir, es)
+		return true
+	}
+	if cn.host.LocalDir != "" && start(localStart(a.localHome(), cn.host.LocalDir)) {
+		return
+	}
+	if last := a.settings.FilesLocalDir; last != "" && dirAnswers(last) && start(last) {
+		return
+	}
+	a.showLocal(l, a.downloadsDir())
 }
 
+// dirAnswers reports whether dir is a folder that can be reached at once.
+// The last folder is opened without being asked for, so one on a network
+// drive gone since must not hold the window up.
+func dirAnswers(dir string) bool {
+	ok := make(chan bool, 1)
+	go func() { ok <- isDownloadDir(dir) }()
+	select {
+	case r := <-ok:
+		return r
+	case <-time.After(time.Second):
+		return false
+	}
+}
+
+// listLocal goes to the folder dir on a local side, and remembers it for
+// the next files pane. Listing the folder shown again is not going there:
+// another pane may have gone elsewhere since.
 func (a *App) listLocal(l *localSide, dir string) {
+	from := l.dir
+	a.showLocal(l, dir)
+	if l.listErr || l.dir == from || l.dir == a.settings.FilesLocalDir || !filepath.IsAbs(l.dir) {
+		return
+	}
+	st := a.settings
+	st.FilesLocalDir = l.dir
+	a.ApplySettings(st)
+}
+
+// showLocal lists the folder dir on a local side.
+func (a *App) showLocal(l *localSide, dir string) {
 	if dir == "" {
 		dir = a.localHome()
 	}
@@ -696,6 +818,7 @@ func (a *App) listLocal(l *localSide, dir string) {
 		l.err, l.listErr = err.Error(), true
 		return
 	}
+	l.drivesView, l.driveSel = false, ""
 	if l.listErr {
 		l.err, l.listErr = "", false
 	}
@@ -713,7 +836,17 @@ func (a *App) goTo(cn *conn, remote bool, dir string) {
 
 // listAgain lists a side's folder again.
 func (a *App) listAgain(cn *conn, remote bool) {
-	a.goTo(cn, remote, cn.fs.side(remote).dir)
+	if !remote {
+		a.refreshLocal(&cn.fs.local)
+		return
+	}
+	if s := &cn.fs.remote; s.openErr != nil {
+		s.openErr = nil
+		cn.fs.publish(nil, 0, nil)
+		a.ensureSFTP(cn)
+		return
+	}
+	a.goTo(cn, true, cn.fs.remote.dir)
 }
 
 // Upload copies local files and folders into the remote folder dir,
@@ -751,7 +884,8 @@ func (a *App) Relay(from, to *conn, paths []string, dir string) {
 // sameServer says the files panes from and to are on the same server as
 // the same user: the same pane, connection or saved host.
 func sameServer(from, to *conn) bool {
-	return from == to || from.s == to.s || from.host.ID != "" && from.host.ID == to.host.ID
+	return sameContainer(from.dockerTarget, to.dockerTarget) &&
+		(from == to || from.s != nil && from.s == to.s || from.host.ID != "" && from.host.ID == to.host.ID)
 }
 
 // plan lists what a transfer of paths into dir copies, then asks about
@@ -768,6 +902,7 @@ func (a *App) plan(cn, from *conn, d sftpsvc.Direction, paths []string, dir stri
 			return
 		}
 	}
+	cn.fs.cancelCompare()
 	if cn.fs.planning != nil {
 		cn.fs.planning.cancel()
 	}
@@ -778,25 +913,36 @@ func (a *App) plan(cn, from *conn, d sftpsvc.Direction, paths []string, dir stri
 	ctx, cancel := context.WithCancel(context.Background())
 	run := &planRun{dir: d, cancel: cancel}
 	cn.fs.planning = run
+	uploadOpts := a.settings.UploadFilterOptions()
 	go func() {
 		defer cancel()
 		var items []sftpsvc.Item
 		var skips []sftpsvc.Skip
+		var uploadSkips []string
+		var unsafeDirs []string
 		var err error
 		switch d {
 		case sftpsvc.Upload:
-			items, err = c.PlanUpload(ctx, paths, dir)
+			items, uploadSkips, err = c.PlanUpload(ctx, paths, dir, uploadOpts)
 		case sftpsvc.Relay:
 			items, skips, err = src.PlanRelay(ctx, paths, c, dir)
 		default:
 			items, skips, err = c.PlanDownload(ctx, paths, dir)
+		}
+		if err == nil && d != sftpsvc.Download {
+			unsafeDirs, err = c.UnsafeDestinations(ctx, items)
 		}
 		a.post(func() {
 			if cn.fs.planning != run {
 				return // canceled, or a newer plan took its place
 			}
 			cn.fs.planning = nil
-			if d != sftpsvc.Upload {
+			if d == sftpsvc.Upload {
+				cn.fs.uploadSkipped, cn.fs.uploadSkippedOpen = nil, false
+				if err == nil {
+					cn.fs.uploadSkipped = uploadSkips
+				}
+			} else {
 				// this plan's skips, none when it failed: not the last one's
 				cn.fs.skipped, cn.fs.skippedCopy = skips, d == sftpsvc.Relay
 			}
@@ -808,7 +954,7 @@ func (a *App) plan(cn, from *conn, d sftpsvc.Direction, paths []string, dir stri
 			if d == sftpsvc.Relay {
 				ask.from, ask.fromName = a.transferClient(from), from.host.Label()
 			}
-			a.resolveConflicts(cn, ask)
+			a.checkUnsafeDst(cn, ask, unsafeDirs)
 		})
 	}()
 }
@@ -841,25 +987,6 @@ func (a *App) filesErr(cn *conn, remote bool, err error) {
 		cn.fs.local.err, cn.fs.local.listErr = msg, false
 	}
 	a.invalidate()
-}
-
-// resolveConflicts goes on through ask's items from ask.at: it asks about
-// the next one already there, or, with none left, queues them.
-func (a *App) resolveConflicts(cn *conn, ask *conflictAsk) {
-	for ; ask.at < len(ask.items); ask.at++ {
-		it := ask.items[ask.at]
-		if it.IsDir || !it.Exists {
-			continue
-		}
-		if ask.all {
-			ask.choice[ask.at] = ask.last
-			continue
-		}
-		cn.fs.conflict, cn.fs.conflictOpen = ask, true
-		return
-	}
-	cn.fs.conflict, cn.fs.conflictOpen = nil, false
-	a.enqueue(cn, ask)
 }
 
 // enqueue makes the folders of a plan resolved and queues its files.
@@ -898,9 +1025,17 @@ func (a *App) enqueue(cn *conn, ask *conflictAsk) {
 					dst = sftpsvc.UniqueName(dst, up, taken)
 				}
 				chosen[dst] = true
-				if ask.dir == sftpsvc.Relay {
+				allowUnsafe := ask.allowsUnsafe(dst)
+				switch {
+				case ask.checked(i):
+					ts.AddChecked(ask.dir, it, allowUnsafe)
+				case ask.dir == sftpsvc.Relay && allowUnsafe:
+					ts.AddRelayAllowUnsafe(ask.from, ask.fromName, it.Src, dst, it.Rel)
+				case ask.dir == sftpsvc.Relay:
 					ts.AddRelay(ask.from, ask.fromName, it.Src, dst, it.Rel)
-				} else {
+				case ask.dir == sftpsvc.Upload && allowUnsafe:
+					ts.AddAllowUnsafe(ask.dir, it.Src, dst, it.Rel)
+				default:
 					ts.Add(ask.dir, it.Src, dst, it.Rel)
 				}
 			}
@@ -922,7 +1057,7 @@ func (a *App) refreshSides(cn *conn) {
 	}
 	fs := cn.fs
 	if fs.local.loaded {
-		a.listLocal(&fs.local, fs.local.dir)
+		a.refreshLocal(&fs.local)
 	}
 	if fs.remote.client != nil {
 		a.listRemote(&fs.remote, fs.remote.dir)
@@ -933,7 +1068,10 @@ func (a *App) refreshSides(cn *conn) {
 func (a *App) Mkdir(cn *conn, remote bool, name string) error {
 	fs := cn.fs
 	if !remote {
-		if _, err := sftpsvc.MkdirLocal(fs.local.dir, name); err != nil {
+		if fs.local.drivesView || fs.local.dir == "" {
+			return errLocalDirNotDir
+		}
+		if _, err := sftpsvc.MkdirPathLocal(fs.local.dir, name); err != nil {
 			return err
 		}
 		a.listLocal(&fs.local, fs.local.dir)
@@ -943,7 +1081,7 @@ func (a *App) Mkdir(cn *conn, remote bool, name string) error {
 	if s.client == nil {
 		return session.ErrNoCredentials
 	}
-	if _, err := s.client.Mkdir(s.dir, name); err != nil {
+	if _, err := s.client.MkdirPath(s.dir, name); err != nil {
 		return err
 	}
 	a.listRemote(s, s.dir)
@@ -1001,159 +1139,155 @@ var deleteMods, deleteKey = func() (ui.Modifiers, ui.Key) {
 // (with Shift or toggleMods), the keys or a drag over the rows. The name
 // of a row chosen drags the entries chosen to the other side. A right
 // click opens the menu of the entries chosen (fileEntries), or of the
-// folder off the rows. opened reports a double click on a chosen row's
-// name, which opens the row as Submitted does. The table shows the
-// columns its width has room for (tableColumns), whose headers sort the
-// rows (resort).
-func (a *App) fileTable(c *ui.Context, cn *conn, remote bool, m locales.Messages, tok theme.Tokens) (tb ui.Element, opened bool) {
+// folder off the rows; a double click or Enter opens the entry. The table
+// shows the columns its width has room for (tableColumns), whose headers
+// sort the rows (resort). focus gives it the keys.
+func (a *App) fileTable(cn *conn, remote bool, m locales.Messages, tok theme.Tokens) (focus func()) {
 	fs := cn.fs
 	sd := fs.side(remote)
-	sd.resort()
-	es, list := sd.entries, &sd.list
-	list.Key = func(i int) any { return es[i].Name }
-	list.Label = func(i int) string { return es[i].Name }
-	ids := tableColumns(sd.width, remote)
-	cols := make([]ui.TableColumn, len(ids))
-	for i, id := range ids {
-		switch id {
-		case colName:
-			cols[i] = ui.TableColumn{ID: id, Title: m.ColName(), Sortable: true}
-		case colSize:
-			cols[i] = ui.TableColumn{ID: id, Title: m.ColSize(), Width: 80, Align: ui.End, Sortable: true}
-		case colModified:
-			cols[i] = ui.TableColumn{ID: id, Title: m.ColModified(), Width: 130, Sortable: true}
-		case colPerm:
-			cols[i] = ui.TableColumn{ID: id, Title: m.InfoPermissions(), Width: 150, Sortable: true}
-		}
-	}
-	key, side := "ltable", 0
+	key := "ltable"
 	if remote {
-		key, side = "rtable", 1
+		key = "rtable"
 	}
-	entries := func() []menuEntry { return a.fileEntries(cn, remote, m) }
-	// menu opens the menu at the window's (x, y) for a right press: on a
-	// row not chosen, it chooses that row; off the rows, it
-	// chooses none, for the folder's menu.
-	menu := func(x, y float32) {
-		if name, ok := sd.rowAt(y); !ok {
-			sd.chosen.Clear()
-			sd.sel = -1
-		} else if !sd.chosen.Has(name) {
-			sd.only(slices.IndexFunc(sd.entries, func(e sftpsvc.Entry) bool { return e.Name == name }))
+	always(sd.resort)
+	var tb *ui.TableElement[sftpsvc.Entry, string]
+	focus = func() { tb.Rows.Focus() }
+	// first is the first row in view, which stays there as other columns
+	// make the table anew.
+	first := 0
+	a.denseTable(fs, key, func(width, zoom func() float32) {
+		type made struct {
+			ids  []string
+			zoom float32
 		}
-		a.openContext(x, y, entries)
-		sd.refocus = true
-	}
-	var chosen []string // the paths a chosen row drags
-	if sd.chosen.Len() > 0 {
-		chosen = sd.paths(remote, sd.picked())
-	}
-	extend := -1
-	sd.rows = sd.rows[:0]
-	// The rows are dense, in the Footnote size, so that a pane shows many,
-	// both as large as the files zoom says.
-	zoom := a.settings.FilesScale()
-	dense := theme.Dense(*c.Theme())
-	dense.FontSize, dense.Spacing = dense.FontSize*zoom, dense.Spacing*zoom
-	ui.Themed(c.Key(key+":dense"), dense).Background(ui.Transparent).Grow(1).FillWidth().MinHeight(0).Children(func() {
-		tb = ui.Table(c.Key(key), list, cols, len(es), func(row, col int) {
-			e := es[row]
-			on := sd.chosen.Has(e.Name)
-			muted := tok.TextMuted
-			if on {
-				muted = tok.AccentText // readable on the choice
+		anewValue(func() made {
+			sd.cols = tableColumns(width(), zoom(), sd.columns.Get().Widths, sd.cols, remote)
+			return made{sd.cols, zoom()}
+		}, func(v made) {
+			cols := make([]ui.TableColumn, len(v.ids))
+			for i, id := range v.ids {
+				cols[i] = ui.TableColumn{ID: id, Width: columnWidths[id] * v.zoom, Sortable: true}
+				switch id {
+				case colName:
+					cols[i].Title = m.ColName()
+				case colSize:
+					cols[i].Title, cols[i].Align = m.ColSize(), style.End
+				case colModified:
+					cols[i].Title = m.ColModified()
+				case colPerm:
+					cols[i].Title = m.InfoPermissions()
+				}
 			}
-			switch ids[col] {
-			case colName:
-				ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
-					name := ui.Row(c).Gap(6).Shrink(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
-						fileImage(c, entryIcon(e), 14*zoom)
-						ui.Text(c, e.Name).SingleLine().Shrink(1)
-					})
-					nb := name.Bounds()
-					if nb.H > 0 {
-						sd.rows = append(sd.rows, rowMark{e.Name, nb.Y, nb.Y + nb.H})
-					} else {
-						c.Invalidate() // a row new here: where it is shows next frame
-					}
-					// The name counts the clicks on it whether its row is chosen
-					// or not, so that a double click opens a row the first
-					// click chose, and takes the right clicks over it.
-					name.HandleInput(func(ev ui.InputEvent) bool {
-						if ev.Kind != ui.InputPointerDown || ev.Button != 1 {
-							return false
-						}
-						menu(nb.X+ev.X, nb.Y+ev.Y)
-						return true
-					})
-					if !on {
-						return // the list chooses it, or drags a choice over the rows
-					}
-					// Chosen, the name drags the rows chosen, and takes its clicks.
-					name.Drag(filesDrag{pane: cn.id, remote: remote, paths: chosen})
-					dbl, clk := name.DoubleClicked(), name.Clicked()
-					switch {
-					case dbl:
-						sd.only(row)
-						opened, fs.opening[side] = true, !clk // released yet?
-					case clk && fs.opening[side]:
-						fs.opening[side] = false
-					case clk:
-						switch mods := name.ClickModifiers(); {
-						case mods&ui.Shift != 0:
-							extend = row
-						case mods&toggleMods != 0:
-							sd.chosen.Remove(e.Name)
-							sd.sel = row
-						default:
-							sd.only(row)
-						}
-						list.Focus(c)
-					}
-				})
-			case colSize:
-				ui.Row(c).Grow(1).Justify(ui.End).AlignItems(ui.Center).Children(func() {
-					if !e.IsDir {
-						ui.Text(c, humanSize(e.Size)).TextColor(muted).SingleLine()
-					} else {
-						a.dirSizeCell(c, cn, remote, e.Name, on, tok, m)
-					}
-				})
-			case colModified:
-				ui.Text(c, e.ModTime.Format("2006-01-02 15:04")).TextColor(muted).SingleLine().Grow(1)
-			case colPerm:
-				text, detail := a.permText(fs, remote, e, m)
-				ui.Text(c, text).TextColor(muted).SingleLine().Shrink(1).Grow(1).Tooltip(detail)
+			tb = ui.Table(val(func() []sftpsvc.Entry { return sd.entries }), func(e sftpsvc.Entry) string { return e.Name }, cols, cellOf(func(e sftpsvc.Entry, col int) {
+				a.fileCell(cn, remote, e, v.ids[col], v.zoom, tok, m)
+			}))
+			tb.Rows.KeepAccent()
+			tb.Select(bind(&sd.cursor)).SelectMany(sd.chosen).DragSelect().RoundRows().Sort(bind(&sd.sort)).Columns(sd.columns)
+			tb.RowLabel(func(e sftpsvc.Entry) string { return e.Name })
+			tb.OnActivate(partOf(func(e sftpsvc.Entry) { a.openEntry(cn, remote, e) }))
+			tb.Style(style.Grow(1), style.Width(style.Fill))
+			a.rowsMenu(tb.Element, tb.Rows.Element, tb.Rows.ContentHeight, sd.unchoose, func() { sd.refocus = true }, func() []menuEntry { return a.fileEntries(cn, remote, m) })
+			a.fileKeys(cn, remote, tb.Rows.Element)
+			if first > 0 {
+				tb.Rows.ScrollTo(first, style.Start)
 			}
-		}).Grow(1).FillWidth()
+			ui.OnCleanup(func() { first, _ = tb.Rows.Visible() })
+			when(func() bool { return sd.scrollTo != "" }, func() {
+				if i := slices.IndexFunc(sd.entries, func(e sftpsvc.Entry) bool { return e.Name == sd.scrollTo }); i >= 0 {
+					tb.Rows.ScrollTo(i, style.Center)
+				}
+				sd.scrollTo = ""
+			})
+		})
 	})
-	if extend >= 0 {
-		list.ExtendTo(extend)
-	}
-	b := tb.Bounds()
-	if b.W != sd.width {
-		sd.width = b.W
-		if len(tableColumns(b.W, remote)) != len(ids) {
-			c.Invalidate() // the columns for this width show next frame
-		}
-	}
-	tb.HandleInput(func(ev ui.InputEvent) bool {
-		if ev.Kind != ui.InputPointerDown || ev.Button != 1 {
-			return false
-		}
-		menu(b.X+ev.X, b.Y+ev.Y)
-		return true
-	})
-	if sd.refocus && a.menu.key != ctxMenuKey {
+	when(func() bool { return sd.refocus && !a.contextOpen() }, func() {
 		// The menu closed: the keys go back to the rows, unless a dialog
 		// it opened takes them.
 		sd.refocus = false
-		if !fs.askOpen && !fs.delOpen && !fs.compressOpen && !fs.infoOpen && !fs.previewOpen {
-			tb.Focus()
+		if !fs.askOpen && !fs.delOpen && !fs.compressOpen && !fs.infoOpen && !fs.previewOpen && !fs.unsafeDstOpen && fs.compare == nil {
+			focus()
 		}
+	})
+	return focus
+}
+
+// denseTable is where a files pane lists rows, under key: dense, in the
+// Footnote size, so that a pane shows many, both as large as the files
+// zoom says, which the wheel and a pinch step. fn makes the rows, with
+// the room they have and the zoom.
+func (a *App) denseTable(fs *filesState, key string, fn func(width, zoom func() float32)) {
+	c := ui.Current()
+	zoom := func() float32 { return a.settings.FilesScale() }
+	box := ui.Column().Key(key+":dense").Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0))
+	onWheel(box, a.filesZoomInput(fs))
+	width := func() float32 { return box.Size().Get().Width }
+	box.Children(func() {
+		anew(zoom, func(z float32) {
+			dense := theme.Dense(*c.Theme())
+			dense.FontSize, dense.Spacing = dense.FontSize*z, dense.Spacing*z
+			ui.Themed(dense).Style(style.Background(style.Transparent), style.Grow(1), style.Width(style.Fill), style.MinHeight(0)).Children(part(func() { fn(width, zoom) }))
+		})
+	})
+}
+
+// rowsMenu gives a list, el, whose rows are height high together in rows,
+// a context menu: a right click off the rows chooses none, for the menu
+// of what they are in; opened runs as the menu opens.
+func (a *App) rowsMenu(el, rows ui.Element, height func() float32, none, opened func(), entries func() []menuEntry) {
+	run := here()
+	el.OnMenuPress(func(at ui.Point) {
+		if y := at.Y - rows.Bounds().Y; y < 0 || y > height() {
+			run(none)
+			changes.Changed()
+		}
+	})
+	a.contextMenu(el, entries, func() bool { opened(); return true })
+}
+
+// fileCell is the cell of e in a side's column id.
+func (a *App) fileCell(cn *conn, remote bool, e sftpsvc.Entry, id string, zoom float32, tok theme.Tokens, m locales.Messages) {
+	fs := cn.fs
+	sd := fs.side(remote)
+	on := func() bool { return sd.chosen.Has(e.Name) }
+	muted := style.Dynamic(func() style.Attr {
+		if on() {
+			return style.TextColor(tok.AccentText) // readable on the choice
+		}
+		return style.TextColor(tok.TextMuted)
+	})
+	switch id {
+	case colName:
+		// Chosen, the name drags the rows chosen; pressed before, it
+		// chooses its row, or drags a choice over the rows.
+		ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Align(style.Center)).Children(func() {
+			anew(on, func(chosen bool) {
+				name := ui.Row().Style(style.Gap(6), style.Shrink(1), style.MinWidth(0), style.Align(style.Center)).Children(func() {
+					fileImage(entryIcon(e), 14*zoom)
+					ui.Text(e.Name).Style(style.SingleLine(true), style.Shrink(1))
+				})
+				if chosen {
+					// Sooner than the rows take the press for a drag over them.
+					name.DragStartDistance(2).DragFrom(func() any {
+						return filesDrag{pane: cn.id, remote: remote, paths: sd.paths(remote, sd.picked())}
+					})
+				}
+			})
+		})
+	case colSize:
+		ui.Row().Style(style.Grow(1), style.Justify(style.End), style.Align(style.Center)).Children(func() {
+			if !e.IsDir {
+				ui.Text(humanSize(e.Size)).Style(muted, style.SingleLine(true))
+			} else {
+				a.dirSizeCell(cn, remote, e.Name, on, tok, m)
+			}
+		})
+	case colModified:
+		ui.Text(e.ModTime.Format("2006-01-02 15:04")).Style(muted, style.SingleLine(true), style.Grow(1))
+	case colPerm:
+		text := func() string { v, _ := a.permText(fs, remote, e, m); return v }
+		detail := func() string { _, v := a.permText(fs, remote, e, m); return v }
+		ui.Text(val(text)).Style(muted, style.SingleLine(true), style.Shrink(1), style.Grow(1)).Tooltip(val(detail))
 	}
-	a.fileKeys(c, cn, remote, tb, entries)
-	return tb, opened
 }
 
 // The columns of a side's table, by ID.
@@ -1164,20 +1298,51 @@ const (
 	colPerm     = "perm"
 )
 
+// columnWidths are the widths of a side's columns at 100% zoom, but for
+// the name's, which takes the room they leave: the permissions' fits
+// "rwx (755/ubuntu)", a longer owner's name going into its tooltip.
+var columnWidths = map[string]float32{colSize: 80, colModified: 130, colPerm: 130}
+
+const (
+	// nameLeast is how wide the names stay, at 100% zoom, before
+	// another column shows beside them.
+	nameLeast float32 = 120
+	// columnSlack is how much of nameLeast a column shown takes before it
+	// goes, so that a width at the edge does not show and hide it in turn.
+	columnSlack float32 = 8
+)
+
 // tableColumns are the columns a side's table has room for at width w (0
 // before it has shown): the name, then its size, when it was modified and
-// its permissions as the table widens. Windows has no permissions to show
-// on the local side.
-func tableColumns(w float32, remote bool) []string {
+// its permissions, each as long as the names keep nameLeast beside the
+// columns before it and itself. The columns are as wide as zoom makes
+// them, or as the user dragged them narrower (widths, by ID); one in
+// shown, the columns of the last frame, stays until the names keep
+// columnSlack less. Windows has no permissions to show on the local side.
+func tableColumns(w, zoom float32, widths map[string]float32, shown []string, remote bool) []string {
 	ids := []string{colName}
-	if w == 0 || w >= 260 {
-		ids = append(ids, colSize)
+	if w == 0 {
+		return append(ids, colSize)
 	}
-	if w >= 420 {
-		ids = append(ids, colModified)
+	more := []string{colSize, colModified}
+	if remote || runtime.GOOS != "windows" {
+		more = append(more, colPerm)
 	}
-	if w >= 600 && (remote || runtime.GOOS != "windows") {
-		ids = append(ids, colPerm)
+	used := nameLeast * zoom
+	for _, id := range more {
+		cw := columnWidths[id] * zoom
+		if u, ok := widths[id]; ok && u > 0 && u < cw {
+			cw = u
+		}
+		room := w
+		if slices.Contains(shown, id) {
+			room += columnSlack * zoom
+		}
+		if used+cw > room {
+			break
+		}
+		used += cw
+		ids = append(ids, id)
 	}
 	return ids
 }
@@ -1210,38 +1375,55 @@ func (a *App) permText(fs *filesState, remote bool, e sftpsvc.Entry, m locales.M
 
 // dirSizeCell is a folder's size in its row: a link that calculates it,
 // a spinner while it does, then the size.
-func (a *App) dirSizeCell(c *ui.Context, cn *conn, remote bool, name string, on bool, tok theme.Tokens, m locales.Messages) {
+func (a *App) dirSizeCell(cn *conn, remote bool, name string, on func() bool, tok theme.Tokens, m locales.Messages) {
 	sd := cn.fs.side(remote)
-	fg := tok.Accent
-	if on {
-		fg = tok.AccentText
+	fg := func() style.Color {
+		if on() {
+			return tok.AccentText
+		}
+		return tok.Accent
 	}
-	switch d := sd.sizes[name]; {
-	case d == nil:
-		label := m.CalculateSizeHint(shownName(name))
-		b := ui.ButtonBase(c.Key("calc:"+name)).Label(label).Tooltip(label).Padding(0, 4).Radius(theme.RadiusSmall).
-			Disabled(remote && cn.fs.remote.client == nil)
-		if !b.IsDisabled() {
-			b.Cursor(ui.CursorPointer)
+	type made struct{ there, counting bool }
+	anew(func() made {
+		d := sd.sizes[name]
+		return made{d != nil, d != nil && d.counting}
+	}, func(v made) {
+		switch {
+		case !v.there:
+			label := m.CalculateSizeHint(shownName(name))
+			b := ui.ButtonBase().Key("calc:" + name).Label(label).Tooltip(label)
+			over := hoverOf(b)
+			off := func() bool { return remote && cn.fs.remote.client == nil }
+			b.Disabled(val(off)).Style(style.Padding(0, 4), style.Radius(theme.RadiusSmall), style.Dynamic(val(func() style.Attr {
+				st := style.Of()
+				if off() {
+					return st
+				}
+				st = style.Cursor(style.CursorPointer)
+				if over() {
+					st = style.Of(st, style.Background(fg().Alpha(0.12)))
+				}
+				return st
+			}))).Children(func() {
+				ui.Text(m.CalculateSize()).Style(style.FontSize(theme.Footnote), style.SingleLine(true), style.Dynamic(func() style.Attr { return style.TextColor(fg()) }))
+			})
+			b.OnClick(part(func() { a.calcSize(cn, remote, name) }))
+		case v.counting:
+			ui.Spinner().Label(m.CalculatingSize(shownName(name))).Style(style.Dynamic(func() style.Attr { return style.TextColor(fg()) }))
+		default:
+			ui.Text(val(func() string {
+				if d := sd.sizes[name]; d != nil {
+					return humanSize(d.size)
+				}
+				return ""
+			})).Style(style.SingleLine(true), style.Dynamic(func() style.Attr {
+				if on() {
+					return style.TextColor(tok.AccentText)
+				}
+				return style.TextColor(tok.TextMuted)
+			}))
 		}
-		if b.Hovered() {
-			b.Background(fg.Alpha(0.12))
-		}
-		b.Children(func() {
-			ui.Text(c, m.CalculateSize()).FontSize(theme.Footnote).TextColor(fg).SingleLine()
-		})
-		if b.Clicked() {
-			a.calcSize(cn, remote, name)
-		}
-	case d.counting:
-		ui.Spinner(c).Label(m.CalculatingSize(shownName(name))).TextColor(fg)
-	default:
-		muted := tok.TextMuted
-		if on {
-			muted = tok.AccentText
-		}
-		ui.Text(c, humanSize(d.size)).TextColor(muted).SingleLine()
-	}
+	})
 }
 
 // calcSize calculates the size of the folder name, in a side's folder.
@@ -1286,45 +1468,47 @@ func (a *App) calcSize(cn *conn, remote bool, name string) {
 // information, Space to preview an image, F2 to rename, Cmd+C and Cmd+V
 // (Ctrl elsewhere) to copy entries and paste them, as a file list does,
 // Escape to choose none and Shift+F10 for the menu.
-func (a *App) fileKeys(c *ui.Context, cn *conn, remote bool, tb ui.Element, entries func() []menuEntry) {
+func (a *App) fileKeys(cn *conn, remote bool, tb ui.Element) {
 	fs := cn.fs
 	sd := fs.side(remote)
-	es := sd.picked()
-	switch {
-	case len(es) == 0:
-	case tb.Shortcut(deleteMods, deleteKey) || deleteKey != ui.KeyDelete && tb.Shortcut(0, ui.KeyDelete):
-		a.askDelete(cn, remote, es)
-	case tb.Shortcut(toggleMods, ui.KeyI):
-		a.openInfo(cn, remote, es)
-	case len(es) == 1 && isImage(es[0]) && tb.Shortcut(0, ui.KeySpace):
-		a.openPreview(cn, remote, es[0].Name)
-	case len(es) == 1 && tb.Shortcut(0, ui.KeyF2):
-		fs.ask, fs.askOpen = &nameAsk{kind: askRename, remote: remote, path: sidePath(remote, sd.dir, es[0].Name), value: es[0].Name}, true
-	case tb.Shortcut(toggleMods, ui.KeyC):
-		a.copyEntries(cn, remote, sd.paths(remote, es))
-	case tb.Shortcut(0, ui.KeyEscape):
-		sd.chosen.Clear()
-	}
-	if a.canPaste(cn, remote) && tb.Shortcut(toggleMods, ui.KeyV) {
-		a.paste(cn, remote)
-	}
-	if tb.Shortcut(ui.Shift, ui.KeyF10) {
-		b := tb.Bounds()
-		a.openContext(b.X+theme.Space(6), b.Y+theme.Space(8), entries)
-	}
+	onKeys(tb, func(ev inputEvent) bool {
+		is := func(mods ui.Modifiers, key ui.Key) bool { return ev.Mods == mods && ev.Key == key }
+		es := sd.picked()
+		switch {
+		case is(toggleMods, ui.KeyV) && a.canPaste(cn, remote):
+			a.paste(cn, remote)
+		case len(es) == 0:
+			return false
+		case is(deleteMods, deleteKey) || is(0, ui.KeyDelete):
+			a.askDelete(cn, remote, es)
+		case is(toggleMods, ui.KeyI):
+			a.openInfo(cn, remote, es)
+		case len(es) == 1 && isImage(es[0]) && is(0, ui.KeySpace):
+			a.openPreview(cn, remote, es[0].Name)
+		case len(es) == 1 && is(0, ui.KeyF2):
+			fs.ask, fs.askOpen = &nameAsk{kind: askRename, remote: remote, path: sidePath(remote, sd.dir, es[0].Name), value: es[0].Name}, true
+		case is(toggleMods, ui.KeyC):
+			a.copyEntries(cn, remote, sd.paths(remote, es))
+		case is(0, ui.KeyEscape):
+			sd.chosen.Clear()
+		default:
+			return false
+		}
+		return true
+	})
 }
 
 // sideHeader is the title row of one side of a files pane, under key: an
 // icon, the side's name and its actions, as many as fit (actionBar). The
 // folder shows in the breadcrumbs below.
-func (a *App) sideHeader(c *ui.Context, key string, tok theme.Tokens, ic *icons.Icon, title string, acts []barAction, m locales.Messages) {
-	row := ui.Row(c.Key(key)).Gap(6).Height(24).Padding(0, 2, 0, 4).AlignItems(ui.Center)
-	reserve := 4 + 2 + 18 + 6 + titleRoom(c, title) + 6
+func (a *App) sideHeader(key string, tok theme.Tokens, ic *icons.Icon, title string, acts func() []barAction, m locales.Messages) {
+	row := ui.Row().Key(key).Style(style.Gap(6), style.Height(24), style.Padding(0, 2, 0, 4), style.Align(style.Center))
+	reserve := 4 + 2 + 18 + 6 + titleRoom(title) + 6
 	row.Children(func() {
-		softTile(c, ic, tok.Accent, 18)
-		ui.Text(c, title).FontWeight(600).FontSize(theme.Footnote).SingleLine().Shrink(1).MinWidth(0)
-		ui.Spacer(c)
-		a.actionBar(c, key, row.Bounds().W, reserve, 6, acts, nil, m)
+		softTile(ic, tok.Accent, 18)
+		ui.Text(title).Style(style.FontWeight(600), style.FontSize(theme.Footnote), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+		ui.Spacer()
+		a.actionBar(key, func() float32 { return row.Size().Get().Width }, func() float32 { return reserve }, 6, acts, nil, m)
 	})
 }
 
@@ -1335,225 +1519,325 @@ const filesCrumbsMin = 120
 // filesBody is a files pane below its header: the server's files, with
 // this computer's beside them (stacked when the pane is narrow) while the
 // pane shows both (Settings.FilesDual), then the pane's transfers.
-func (a *App) filesBody(c *ui.Context, t *layout.Tab, n *layout.Node, cn *conn, width float32, tok theme.Tokens, m locales.Messages) {
-	fs := cn.fs
-	dual := a.settings.FilesDual
-	if dual && !fs.local.loaded {
-		a.listLocalFirst(cn)
-	}
-	a.ensureSFTP(cn)
-	a.refreshForTransfers(c, cn)
-	l, s := &fs.local, &fs.remote
-	stacked := width > 0 && width < 620
-	body := ui.Column(c.Key("files")).Grow(1).FillWidth().Padding(8).Gap(8)
-	body.Children(func() {
-		a.unfinishedView(c, cn, tok, m)
-		a.noReportView(c, t, cn, tok, m)
-		a.planningView(c, cn, tok, m)
-		a.workingView(c, cn, tok, m)
-		a.skippedView(c, cn, tok, m)
-		// Each side keeps clear of the line the sides are resized by.
-		gap := func(first bool) (top, right, bottom, left float32) {
-			switch {
-			case !dual:
-				return 0, 0, 0, 0
-			case stacked && first:
-				return 0, 0, 5, 0
-			case stacked:
-				return 5, 0, 0, 0
-			case first:
-				return 0, 5, 0, 0
-			}
-			return 0, 0, 0, 5
-		}
-		// sideCard is a side's card: its header, the breadcrumbs of its
-		// folder and its rows, kept inside its rounded edge.
-		sideCard := func(key string) ui.Element {
-			return ui.Column(c.Key(key)).Fill().Gap(2).Padding(4, 6, 6, 6).Radius(theme.RadiusCard-2).Border(1, tok.Line).Clip()
-		}
-		localPane := func() {
-			ui.Box(c.Key("lpad")).Fill().Padding(gap(true)).Children(func() {
-				local := sideCard("local")
-				local.Children(func() {
-					picked := l.picked()
-					a.sideHeader(c, "lhead:"+strconv.Itoa(cn.id), tok, icons.LocalDisk, m.Local(), []barAction{
-						{Key: "lup", Button: IconButton{Icon: icons.GoUp, Label: m.LocalUp(), Size: Tiny},
-							Do: func() { a.listLocal(l, filepath.Dir(l.dir)) }},
-						{Key: "lrefresh", Button: IconButton{Icon: icons.Refresh, Label: m.LocalRefresh(), Size: Tiny},
-							Do: func() { a.listLocal(l, l.dir) }},
-						{Key: "lsearch", Button: IconButton{Icon: icons.Search, Label: m.SearchLocalFiles(), Active: l.search != nil, Toggle: true, Size: Tiny},
-							Do: l.toggleSearch},
-						{Key: "lmkdir", Button: IconButton{Icon: icons.NewFolder, Label: m.LocalNewFolder(), Size: Tiny},
-							Do: func() { fs.ask, fs.askOpen = &nameAsk{kind: askMkdir}, true }},
-						{Key: "upload", Button: IconButton{Icon: icons.Upload, Label: m.UploadSelected(), Disabled: s.client == nil || len(picked) == 0, Size: Tiny},
-							Do: func() { a.Upload(cn, l.paths(false, picked), s.dir) }},
-					}, m)
-					a.crumbsBar(c, cn, false, tok, m)
-					if l.search != nil {
-						a.searchView(c, cn, false, tok, m)
-					} else {
-						tb, opened := a.fileTable(c, cn, false, m, tok)
-						if e, ok := selected(l.sel, l.entries); (tb.Submitted() || opened) && ok {
-							a.openEntry(cn, false, e)
-						}
-					}
-					if l.err != "" {
-						ui.Text(c, securityText(m, l.err)).TextColor(tok.Danger).FontSize(theme.Footnote)
-					}
+func (a *App) filesBody(t *layout.Tab, n *layout.Node, cn *conn, width func() float32, tok theme.Tokens, m locales.Messages) {
+	c := ui.Current()
+	anew(func() *filesState { return cn.fs }, func(fs *filesState) {
+		dual := func() bool { return a.settings.FilesDual }
+		when(func() bool { return dual() && !fs.local.loaded }, func() {
+			a.listLocalFirst(cn)
+		})
+		always(func() {
+			a.ensureSFTP(cn)
+			a.refreshForTransfers(cn)
+		})
+		l, s := &fs.local, &fs.remote
+		stacked := func() bool { return width() > 0 && width() < 620 }
+		body := ui.Column().Key("files").Style(style.Grow(1), style.Width(style.Fill), style.Padding(8), style.Gap(8))
+		body.Children(func() {
+			a.unfinishedView(cn, tok, m)
+			a.noReportView(t, cn, tok, m)
+			a.planningView(cn, tok, m)
+			show(func() bool {
+				work := cn.fs.working
+				return work != nil && work.deletion != nil
+			}, func() {
+				anew(func() *fileWork { return cn.fs.working }, func(work *fileWork) {
+					work.deletion.view(tok, m)
 				})
-				// remote rows download here, from this pane or another files
-				// pane (on its own connection, in its own queue)
-				if d, ok := ui.Drop[filesDrag](local); ok && d.remote {
-					if src := a.conns[d.pane]; src != nil && src.fs != nil {
-						a.Download(src, d.paths, l.dir)
-					}
-				}
-				if d, ok := ui.DragOver[filesDrag](local); ok && d.remote {
-					local.Background(tok.Accent.Alpha(0.08))
-				}
+			}, func() {
+				a.workingView(cn, tok, m)
 			})
-		}
-		// remoteActions are the remote side's actions: in its header
-		// beside the local side, else in one row with its breadcrumbs.
-		remoteActions := func() []barAction {
-			var acts []barAction
-			if s.opening {
-				acts = append(acts, barAction{Key: "ropening", Show: func() ui.Element { return ui.Spinner(c) }})
+			a.skippedView(cn, tok, m)
+			a.uploadSkippedView(cn, tok, m)
+			// Each side keeps clear of the line the sides are resized by.
+			gap := func(first bool) (top, right, bottom, left float32) {
+				switch {
+				case !dual():
+					return 0, 0, 0, 0
+				case stacked() && first:
+					return 0, 0, 5, 0
+				case stacked():
+					return 5, 0, 0, 0
+				case first:
+					return 0, 5, 0, 0
+				}
+				return 0, 0, 0, 5
 			}
-			picked := s.picked()
-			off := s.client == nil
-			acts = append(acts,
-				barAction{Key: "rup", Button: IconButton{Icon: icons.GoUp, Label: m.RemoteUp(), Disabled: off, Size: Tiny}, Do: func() {
-					if s.dir != "" {
-						a.listRemote(s, sftpsvc.RemoteParent(s.dir))
-					}
-				}},
-				barAction{Key: "rrefresh", Button: IconButton{Icon: icons.Refresh, Label: m.RemoteRefresh(), Disabled: off, Size: Tiny},
-					Do: func() { a.listRemote(s, s.dir) }},
-				barAction{Key: "rsearch", Button: IconButton{Icon: icons.Search, Label: m.SearchRemoteFiles(), Active: s.search != nil, Toggle: true, Disabled: off, Size: Tiny},
-					Do: s.toggleSearch},
-				barAction{Key: "rmkdir", Button: IconButton{Icon: icons.NewFolder, Label: m.RemoteNewFolder(), Disabled: off, Size: Tiny},
-					Do: func() { fs.ask, fs.askOpen = &nameAsk{kind: askMkdir, remote: true}, true }})
-			if !dual {
+			// sideCard is a side's card: its header, the breadcrumbs of its
+			// folder and its rows, kept inside its rounded edge.
+			sideCard := func(key string) ui.Element {
+				return ui.Column().Key(key).Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(2), style.Padding(4, 6, 6, 6), style.Radius(theme.RadiusCard-2), style.BorderWidth(1), style.BorderColor(tok.Line), style.Overflow(style.Clip))
+			}
+			localPane := func() {
+				ui.Box().Key("lpad").Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(gap(true))).Children(func() {
+					local := sideCard("local").ObserveInput(func(ui.InputEvent) { fs.localActive = true })
+					local.Children(func() {
+						picked := func() []sftpsvc.Entry { return l.picked() }
+						a.sideHeader("lhead:"+strconv.Itoa(cn.id), tok, icons.LocalDisk, m.Local(), func() []barAction {
+							return []barAction{
+								{Key: "lup", Button: IconButton{Icon: icons.GoUp, Label: m.LocalUp(), Disabled: l.drivesView, Size: Tiny},
+									Do: func() { a.localUp(l) }},
+								{Key: "lrefresh", Button: IconButton{Icon: icons.Refresh, Label: m.LocalRefresh(), Size: Tiny},
+									Do: func() { a.refreshLocal(l) }},
+								{Key: "lsearch", Button: IconButton{Icon: icons.Search, Label: m.SearchLocalFiles(), Active: !l.drivesView && l.search != nil, Toggle: true, Disabled: l.drivesView, Size: Tiny},
+									Do: func() {
+										if !l.drivesView {
+											l.toggleSearch()
+										}
+									}},
+								a.hiddenAction("lhidden", false, m),
+								{Key: "compare", Button: IconButton{Icon: icons.Forward, Label: m.CompareDirs(), Disabled: !a.canCompare(cn), Size: Tiny},
+									Do: func() { a.compareDirs(cn) }},
+								{Key: "lmkdir", Button: IconButton{Icon: icons.NewFolder, Label: m.LocalNewFolder(), Disabled: l.drivesView, Size: Tiny},
+									Do: func() {
+										if !l.drivesView {
+											fs.ask, fs.askOpen = &nameAsk{kind: askMkdir}, true
+										}
+									}},
+								{Key: "upload", Button: IconButton{Icon: icons.Upload, Label: m.UploadSelected(), Disabled: s.client == nil || l.drivesView || len(picked()) == 0, Size: Tiny},
+									Do: func() {
+										if !l.drivesView {
+											a.Upload(cn, l.paths(false, picked()), s.dir)
+										}
+									}},
+							}
+						}, m)
+						a.crumbsBar(cn, false, tok, m)
+						anew(func() int {
+							switch {
+							case l.drivesView:
+								return 1
+							case l.search != nil:
+								return 2
+							default:
+								return 3
+							}
+						}, func(v int) {
+							switch v {
+							case 1: // l.drivesView
+								a.driveTable(cn, m, tok)
+							case 2: // l.search != nil
+								a.searchView(cn, false, tok, m)
+							case 3: //
+								a.fileTable(cn, false, m, tok)
+							}
+						})
+						show(func() bool { return l.err != "" }, func() {
+							ui.Text(val(func() string { return securityText(m, l.err) })).Style(style.TextColor(tok.Danger), style.FontSize(theme.Footnote))
+						})
+					})
+					// remote rows download here, from this pane or another files
+					// pane (on its own connection, in its own queue)
+					drops(local, tok, func(d filesDrag) bool { return d.remote && !l.drivesView && l.dir != "" }, func(d filesDrag) {
+						if src := a.conns[d.pane]; src != nil && src.fs != nil {
+							a.Download(src, d.paths, l.dir)
+						}
+					})
+				})
+			}
+			// remoteActions are the remote side's actions: in its header
+			// beside the local side, else in one row with its breadcrumbs.
+			remoteActions := func() []barAction {
+				var acts []barAction
+				if s.opening {
+					acts = append(acts, barAction{Key: "ropening", Show: func() ui.Element {
+						return ui.Spinner()
+					}})
+				}
+				picked := s.picked()
+				off := s.client == nil
 				acts = append(acts,
-					barAction{Key: "rupfiles", Button: IconButton{Icon: icons.Upload, Label: m.UploadFiles(), Disabled: off || a.p.PickFiles == nil, Size: Tiny},
-						Do: func() { a.pickUpload(cn, s.dir, false, m) }},
-					barAction{Key: "rupfolder", Button: IconButton{Icon: icons.UploadFolder, Label: m.UploadFolder(), Disabled: off || a.p.PickFolder == nil, Size: Tiny},
-						Do: func() { a.pickUpload(cn, s.dir, true, m) }})
+					barAction{Key: "rup", Button: IconButton{Icon: icons.GoUp, Label: m.RemoteUp(), Disabled: off, Size: Tiny}, Do: func() {
+						if s.dir != "" {
+							a.listRemote(s, sftpsvc.RemoteParent(s.dir))
+						}
+					}},
+					barAction{Key: "rrefresh", Button: IconButton{Icon: icons.Refresh, Label: m.RemoteRefresh(), Disabled: off && s.openErr == nil, Size: Tiny},
+						Do: func() { a.listAgain(cn, true) }},
+					barAction{Key: "rsearch", Button: IconButton{Icon: icons.Search, Label: m.SearchRemoteFiles(), Active: s.search != nil, Toggle: true, Disabled: off, Size: Tiny},
+						Do: s.toggleSearch},
+					a.hiddenAction("rhidden", true, m),
+					barAction{Key: "rmkdir", Button: IconButton{Icon: icons.NewFolder, Label: m.RemoteNewFolder(), Disabled: off, Size: Tiny},
+						Do: func() { fs.ask, fs.askOpen = &nameAsk{kind: askMkdir, remote: true}, true }})
+				if !dual() {
+					acts = append(acts,
+						barAction{Key: "rupfiles", Button: IconButton{Icon: icons.Upload, Label: m.UploadFiles(), Disabled: off || a.p.PickFiles == nil, Size: Tiny},
+							Do: func() { a.pickUpload(cn, s.dir, false, m) }},
+						barAction{Key: "rupfolder", Button: IconButton{Icon: icons.UploadFolder, Label: m.UploadFolder(), Disabled: off || a.p.PickFolder == nil, Size: Tiny},
+							Do: func() { a.pickUpload(cn, s.dir, true, m) }})
+				}
+				label := m.DownloadSelected()
+				if !dual() || l.drivesView {
+					label = m.DownloadTo()
+				}
+				return append(acts, barAction{Key: "download", Button: IconButton{Icon: icons.Download, Label: label, Disabled: off || len(picked) == 0, Size: Tiny},
+					Do: func() { a.downloadTo(cn, s.paths(true, picked), m) }})
 			}
-			label := m.DownloadSelected()
-			if !dual {
-				label = m.DownloadTo()
-			}
-			return append(acts, barAction{Key: "download", Button: IconButton{Icon: icons.Download, Label: label, Disabled: off || len(picked) == 0, Size: Tiny},
-				Do: func() { a.downloadTo(cn, s.paths(true, picked), m) }})
-		}
-		remotePane := func() {
-			ui.Box(c.Key("rpad")).Fill().Padding(gap(false)).Children(func() {
-				remote := sideCard("remote")
-				remote.Children(func() {
-					if dual {
-						a.sideHeader(c, "rhead:"+strconv.Itoa(cn.id), tok, icons.Host, m.Remote(), remoteActions(), m)
-					} else {
-						// The breadcrumbs keep room for a few folders.
-						bar := ui.Row(c.Key("rbar")).Gap(2).MinHeight(24).Shrink(0).FillWidth().AlignItems(ui.Center)
-						bar.Children(func() {
-							ui.Row(c.Key("rcrumbsbox")).Grow(1).Shrink(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
-								if s.client != nil {
-									a.crumbsBar(c, cn, true, tok, m)
-								}
+			remotePane := func() {
+				ui.Box().Key("rpad").Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(gap(false))).Children(func() {
+					remote := sideCard("remote").ObserveInput(func(ui.InputEvent) { fs.localActive = false })
+					remote.Children(func() {
+						show(dual, func() {
+							show(func() bool {
+								name := cn.containerName()
+								return name != ""
+							}, func() {
+								name := func() string { return cn.containerName() }
+								anew(func() string { return a.pv(name()) }, func(v string) {
+									a.sideHeader("rhead:"+strconv.Itoa(cn.id), tok, icons.Docker, v, remoteActions, m)
+								})
+							}, func() {
+								a.sideHeader("rhead:"+strconv.Itoa(cn.id), tok, icons.Host, m.Remote(), remoteActions, m)
 							})
-							a.actionBar(c, "rbar:"+strconv.Itoa(cn.id), bar.Bounds().W, filesCrumbsMin+2, 2, remoteActions(), nil, m)
-						})
-					}
-					if s.client == nil {
-						ui.Column(c).Grow(1).Center().Children(func() {
-							if s.opening || cn.s.Status().State != session.Connected {
-								ui.Text(c, a.pv(a.statusText(m, cn.host, cn.s.Status(), c.Now()))).TextColor(tok.TextMuted)
-							}
-							if session.Classify(cn.s.Status().Err) == session.KindHostChanged {
-								if (IconButton{Icon: icons.HostKey, Label: m.HostKeyReview()}).Clicked(c, "review-host-key") {
-									a.reviewHostKey(cn)
+						}, func() {
+							// The breadcrumbs keep room for a few folders.
+							bar := ui.Row().Key("rbar").Style(style.Gap(2), style.MinHeight(24), style.NoShrink(true), style.Width(style.Fill), style.Align(style.Center))
+							bar.Children(func() {
+								show(func() bool {
+									name := cn.containerName()
+									return name != ""
+								}, func() {
+									name := func() string { return cn.containerName() }
+									anew(func() string { return a.pv(name()) }, func(v string) {
+										containerBadge(m, tok, v)
+									})
+								})
+								ui.Row().Key("rcrumbsbox").Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Align(style.Center)).Children(func() {
+									show(func() bool { return s.client != nil }, func() {
+										a.crumbsBar(cn, true, tok, m)
+									})
+								})
+								reserve := func() float32 {
+									reserve := float32(filesCrumbsMin + 2)
+									if name := cn.containerName(); name != "" {
+										reserve += containerBadgeWidth(a.pv(name)) + 2
+									}
+									return reserve
 								}
-							}
-							if s.err != "" {
-								ui.Text(c, a.pv(m.ErrGeneric(securityText(m, s.err)))).TextColor(tok.Danger).FontSize(theme.Footnote)
-							}
-							if s.sudoHeld {
-								a.sudoHeldActions(c, cn, m)
-							}
+								a.actionBar("rbar:"+strconv.Itoa(cn.id), func() float32 { return bar.Size().Get().Width }, reserve, 2, remoteActions, nil, m)
+							})
 						})
-						if s.search != nil && s.search.running {
-							s.search.stop() // it goes on once connected again
+						show(func() bool { return s.client == nil }, func() {
+							ui.Column().Style(style.Grow(1), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+								show(func() bool { return s.opening || cn.s.Status().State != session.Connected }, func() {
+									ui.Text(val(func() string { return a.pv(a.statusText(m, cn.host, cn.s.Status(), c.Now())) })).Style(style.TextColor(tok.TextMuted))
+								})
+								show(func() bool { return session.Classify(cn.s.Status().Err) == session.KindHostChanged }, func() {
+									IconButton{Icon: icons.HostKey, Label: m.HostKeyReview()}.Show(func() {
+										a.reviewHostKey(cn)
+									})
+								})
+								show(func() bool { return s.openErr != nil }, func() {
+									// A container that cannot be opened says why, and
+									// opens again from here once it can.
+									msg := func() string { v, _ := a.containerFilesText(cn, m, s.openErr); return v }
+									detail := func() string { _, v := a.containerFilesText(cn, m, s.openErr); return v }
+									ui.Text(val(msg)).Style(style.TextColor(tok.Danger), style.FontSize(theme.Footnote))
+									show(func() bool { return detail() != "" }, func() {
+										ui.Text(val(detail)).Style(style.TextColor(tok.TextMuted), style.FontSize(theme.Caption))
+									})
+									IconButton{Icon: icons.Refresh, Label: m.RemoteRefresh()}.Show(func() {
+										a.listAgain(cn, true)
+									})
+								}, func() {
+									show(func() bool { return s.err != "" }, func() {
+										ui.Text(val(func() string { return a.pv(m.ErrGeneric(securityText(m, s.err))) })).Style(style.TextColor(tok.Danger), style.FontSize(theme.Footnote))
+									})
+								})
+								show(func() bool { return s.sudoHeld }, func() {
+									a.sudoHeldActions(cn, m)
+								})
+							})
+							when(func() bool { return s.search != nil && s.search.running }, func() {
+								s.search.stop() // it goes on once connected again
+							})
+						}, func() {
+							show(dual, func() {
+								a.crumbsBar(cn, true, tok, m)
+							})
+							show(func() bool { return s.search != nil }, func() {
+								a.searchView(cn, true, tok, m)
+							}, func() {
+								focus := a.fileTable(cn, true, m, tok)
+								when(func() bool { return a.focusReq == cn.id && a.page == pageWorkspace }, func() {
+									focus()
+									fs.localActive = false
+									a.focusReq = 0
+								})
+								show(func() bool { return len(s.entries) == 0 }, func() {
+									ui.Text(m.Empty()).Style(style.TextColor(tok.TextMuted), style.FontSize(theme.Footnote))
+								})
+							})
+							show(func() bool { return s.err != "" && cn.containerName() != "" }, func() {
+								msg := func() string { v, _ := a.containerFilesText(cn, m, errors.New(s.err)); return v }
+								detail := func() string { _, v := a.containerFilesText(cn, m, errors.New(s.err)); return v }
+								ui.Text(val(msg)).Style(style.TextColor(tok.Danger), style.FontSize(theme.Footnote))
+								show(func() bool { return detail() != "" }, func() {
+									ui.Text(val(detail)).Style(style.TextColor(tok.TextMuted), style.FontSize(theme.Caption))
+								})
+							}, func() {
+								show(func() bool { return s.err != "" }, func() {
+									ui.Text(val(func() string { return m.ErrGeneric(securityText(m, s.err)) })).Style(style.TextColor(tok.Danger), style.FontSize(theme.Footnote))
+								})
+							})
+						})
+					})
+					fileDrops(remote, tok, func(files []string) { a.Upload(cn, files, s.dir) })
+					// local rows upload here, from this pane or another one: the
+					// local disk is the same for all. Remote rows of another pane
+					// copy here from their server (Relay); this pane's own rows
+					// dropped back on it are left alone.
+					drops(remote, tok, func(d filesDrag) bool { return !d.remote || d.pane != cn.id }, func(d filesDrag) {
+						if !d.remote {
+							a.Upload(cn, d.paths, s.dir)
+						} else if src := a.conns[d.pane]; src != nil && src.fs != nil {
+							a.Relay(src, cn, d.paths, s.dir)
 						}
-						return
-					}
-					if dual {
-						a.crumbsBar(c, cn, true, tok, m)
-					}
-					if s.search != nil {
-						a.searchView(c, cn, true, tok, m)
-					} else {
-						tb, opened := a.fileTable(c, cn, true, m, tok)
-						if a.focusReq == cn.id && a.page == pageWorkspace {
-							tb.Focus()
-							a.focusReq = 0
-						}
-						if e, ok := selected(s.sel, s.entries); (tb.Submitted() || opened) && ok {
-							a.openEntry(cn, true, e)
-						}
-						if len(s.entries) == 0 {
-							ui.Text(c, m.Empty()).TextColor(tok.TextMuted).FontSize(theme.Footnote)
-						}
-					}
-					if s.err != "" {
-						ui.Text(c, m.ErrGeneric(securityText(m, s.err))).TextColor(tok.Danger).FontSize(theme.Footnote)
-					}
+					})
 				})
-				if files := remote.DroppedFiles(); len(files) > 0 {
-					a.Upload(cn, files, s.dir)
+			}
+			anew(func() int {
+				switch {
+				case !dual():
+					return 1
+				case stacked():
+					return 2
+				default:
+					return 3
 				}
-				// local rows upload here, from this pane or another one: the
-				// local disk is the same for all. Remote rows of another pane
-				// copy here from their server (Relay); this pane's own rows
-				// dropped back on it are left alone.
-				if d, ok := ui.Drop[filesDrag](remote); ok {
-					if src := a.conns[d.pane]; !d.remote {
-						a.Upload(cn, d.paths, s.dir)
-					} else if d.pane != cn.id && src != nil && src.fs != nil {
-						a.Relay(src, cn, d.paths, s.dir)
-					}
-				}
-				if d, ok := ui.DragOver[filesDrag](remote); remote.FileDragOver() || ok && (!d.remote || d.pane != cn.id) {
-					remote.Background(tok.Accent.Alpha(0.08))
+			}, func(v int) {
+				switch v {
+				case 1: // !dual()
+					ui.Column().Key("single").Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0)).Children(remotePane)
+				case 2: // stacked
+					ui.SplitVerticalPercent(bind(&a.filesSplit), localPane, remotePane).Key("stacked").Style(style.Grow(1), style.Width(style.Fill))
+				case 3: //
+					ui.SplitPercent(bind(&a.filesSplit), localPane, remotePane).Key("sides").Style(style.Grow(1), style.Width(style.Fill))
 				}
 			})
-		}
-		switch {
-		case !dual:
-			ui.Column(c.Key("single")).Grow(1).FillWidth().MinHeight(0).Children(remotePane)
-		case stacked:
-			ui.SplitVerticalPercent(c.Key("stacked"), &a.filesSplit, localPane, remotePane).Grow(1).FillWidth()
-		default:
-			ui.SplitPercent(c.Key("sides"), &a.filesSplit, localPane, remotePane).Grow(1).FillWidth()
-		}
+		})
+		always(func() {
+			if dual() {
+				a.saveFilesSplit()
+			}
+		})
+		when(func() bool { return body.FocusWithin() && t.Focus != n.ID }, func() {
+			t.Focus = n.ID
+		})
+		a.askView(cn, m)
+		a.deleteView(cn, m)
+		a.unsafeDstView(cn, m)
+		a.conflictView(cn, m)
+		a.compareView(cn, m)
+		a.openAskView(cn, m)
+		a.withView(cn, tok, m)
+		a.extViews(cn, tok, m)
+		a.snippetView(cn, tok, m)
+		a.transfersSheet(cn, tok, m)
+		a.infoView(cn, tok, m)
+		a.compressView(cn, tok, m)
+		a.previewView(cn, tok, m)
 	})
-	if dual {
-		a.saveFilesSplit(c)
-	}
-	if body.FocusWithin() && t.Focus != n.ID {
-		t.Focus = n.ID
-	}
-	a.askView(c, cn, m)
-	a.deleteView(c, cn, m)
-	a.conflictView(c, cn, m)
-	a.openAskView(c, cn, m)
-	a.withView(c, cn, tok, m)
-	a.snippetView(c, cn, tok, m)
-	a.transfersSheet(c, cn, tok, m)
-	a.infoView(c, cn, tok, m)
-	a.compressView(c, cn, tok, m)
-	a.previewView(c, cn, tok, m)
 }
 
 // splitRest is how long the files panes' split rests before it is saved.
@@ -1561,7 +1845,8 @@ const splitRest = 500 * time.Millisecond
 
 // saveFilesSplit saves the files panes' split once it rests where it was
 // dragged to, kept between 10 and 90 percent.
-func (a *App) saveFilesSplit(c *ui.Context) {
+func (a *App) saveFilesSplit() {
+	c := ui.Current()
 	a.filesSplit = min(max(a.filesSplit, 10), 90)
 	if a.filesSplit == a.settings.FilesSplit {
 		return
@@ -1570,7 +1855,7 @@ func (a *App) saveFilesSplit(c *ui.Context) {
 		a.splitSeen, a.splitAt = a.filesSplit, c.Now()
 	}
 	if wait := splitRest - c.Now().Sub(a.splitAt); wait > 0 {
-		c.After(wait)
+		a.wake(wait)
 		return
 	}
 	st := a.settings
@@ -1584,6 +1869,71 @@ func (a *App) toggleDual() {
 	st := a.settings
 	st.FilesDual = !st.FilesDual
 	a.ApplySettings(st)
+}
+
+// showsHidden reports whether the remote, or the local, side of the files
+// panes shows its hidden files (settings.HideHiddenRemote, HideHiddenLocal).
+func (a *App) showsHidden(remote bool) bool {
+	if remote {
+		return !a.settings.HideHiddenRemote
+	}
+	return !a.settings.HideHiddenLocal
+}
+
+// toggleHidden shows the hidden files of the remote, or the local, side
+// of every files pane and the next ones, or no longer; the other side
+// stays as it is.
+func (a *App) toggleHidden(remote bool) {
+	st := a.settings
+	if remote {
+		st.HideHiddenRemote = !st.HideHiddenRemote
+	} else {
+		st.HideHiddenLocal = !st.HideHiddenLocal
+	}
+	if err := a.ApplySettings(st); err != nil {
+		a.toastError(err.Error())
+	}
+}
+
+// toggleHiddenHere is the shortcut's toggleHidden: of the side of the
+// focused files pane its input last went to (the remote side while the
+// pane shows no local one), said in a toast, since the other side keeps
+// its own. With no files pane focused it does nothing.
+func (a *App) toggleHiddenHere() {
+	cn := a.focused()
+	if a.page != pageWorkspace || cn == nil || cn.kind != layout.Files || cn.fs == nil {
+		return
+	}
+	remote := !(a.settings.FilesDual && cn.fs.localActive)
+	a.toggleHidden(remote)
+	shown := a.showsHidden(remote)
+	a.toast(func(m locales.Messages) ui.Toast {
+		t := m.HiddenRemoteHidden()
+		switch {
+		case remote && shown:
+			t = m.HiddenRemoteShown()
+		case !remote && shown:
+			t = m.HiddenLocalShown()
+		case !remote:
+			t = m.HiddenLocalHidden()
+		}
+		return ui.Toast{ID: "hiddenfiles", Title: t}
+	})
+}
+
+// hiddenLabel names the switch of a side's hidden files.
+func hiddenLabel(m locales.Messages, remote bool) string {
+	if remote {
+		return m.ShowHiddenRemote()
+	}
+	return m.ShowHiddenLocal()
+}
+
+// hiddenAction is the button of a files pane's remote, or local, side for
+// its hidden files (toggleHidden).
+func (a *App) hiddenAction(key string, remote bool, m locales.Messages) barAction {
+	return barAction{Key: key, Button: IconButton{Icon: icons.ShowHidden, Label: hiddenLabel(m, remote), Active: a.showsHidden(remote), Toggle: true, Size: Tiny},
+		Do: func() { a.toggleHidden(remote) }}
 }
 
 // pickUpload asks for files, or a folder, to upload into the remote
@@ -1625,7 +1975,7 @@ func (a *App) downloadTo(cn *conn, paths []string, m locales.Messages) {
 	if len(paths) == 0 {
 		return
 	}
-	if a.settings.FilesDual && cn.fs.local.dir != "" {
+	if a.settings.FilesDual && !cn.fs.local.drivesView && cn.fs.local.dir != "" {
 		a.Download(cn, paths, cn.fs.local.dir)
 		return
 	}
@@ -1649,25 +1999,13 @@ func (a *App) downloadTo(cn *conn, paths []string, m locales.Messages) {
 	}()
 }
 
-// localHome is where the local side of a files pane starts.
+// localHome is the base for host-relative local paths.
 func (a *App) localHome() string {
 	if a.p.HomeDir != "" {
 		return a.p.HomeDir
 	}
 	dir, _ := os.UserHomeDir()
 	return dir
-}
-
-// downloadsDir is where a download is asked to go first: the user's
-// Downloads folder, when there is one.
-func (a *App) downloadsDir() string {
-	home := a.localHome()
-	if d := filepath.Join(home, "Downloads"); home != "" {
-		if fi, err := os.Stat(d); err == nil && fi.IsDir() {
-			return d
-		}
-	}
-	return home
 }
 
 // selected is the entry of row sel of es, if any.
@@ -1680,7 +2018,8 @@ func selected(sel int, es []sftpsvc.Entry) (sftpsvc.Entry, bool) {
 
 // refreshForTransfers lists the sides again as transfers finish: once
 // all are, else at most every second.
-func (a *App) refreshForTransfers(c *ui.Context, cn *conn) {
+func (a *App) refreshForTransfers(cn *conn) {
+	c := ui.Current()
 	fs := cn.fs
 	done, active := 0, 0
 	for _, t := range fs.transfers.List() {
@@ -1702,7 +2041,7 @@ func (a *App) refreshForTransfers(c *ui.Context, cn *conn) {
 		a.refreshSides(cn)
 		return
 	}
-	c.After(time.Second)
+	a.wake(time.Second)
 }
 
 func errString(err error) string {

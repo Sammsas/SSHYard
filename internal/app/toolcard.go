@@ -2,42 +2,91 @@ package app
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/Licoy/sshyard/internal/ai/agent"
 	"github.com/Licoy/sshyard/internal/ai/policy"
 	"github.com/Licoy/sshyard/internal/icons"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/locales"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // toolCard keeps the operation, approval and execution status visible while
-// command, output and other details stay folded until explicitly opened.
-func (a *App) toolCard(c *ui.Context, cn *conn, it *aiItem, tok theme.Tokens, m locales.Messages) {
-	card := it.tool
-	ui.Column(c).FillWidth().Radius(theme.RadiusControl).Background(tok.Fill).Border(1, tok.Line).Clip().Children(func() {
-		ui.Row(c.Key("toolhead")).Padding(theme.Space(1)).Gap(theme.Space(2)).AlignItems(ui.Center).FillWidth().Children(func() {
-			ic, label := icons.Collapse, m.AiToolExpand()
-			if it.open {
-				ic, label = icons.Expand, m.AiToolCollapse()
-			}
-			if (IconButton{Icon: ic, Label: label, Active: it.open, Toggle: true, Size: Small}).Clicked(c, "details") {
-				it.open = !it.open
-			}
-			ui.Icon(c, icons.Skill.SVG).Size(Small, Small).Shrink(0).TextColor(tok.TextMuted)
-			ui.Text(c, toolName(m, card)).FontWeight(600).FontSize(theme.Footnote).SingleLine().Shrink(1).MinWidth(0)
-			ui.Spacer(c)
-			switch card.Verdict {
-			case "auto", "full", "reviewer", "user":
-				ui.Text(c, m.AiToolApproved(verdictText(m, card.Verdict))).FontSize(theme.Caption).TextColor(tok.TextMuted).SingleLine().Shrink(0)
-			}
-			status, tint := toolStatus(m, card, tok)
-			ui.Text(c, status).FontSize(theme.Caption).FontWeight(500).TextColor(tint).SingleLine().Shrink(0)
+// risk, command, output and other details stay folded until explicitly
+// opened; a failure's reason also sits beside its remote/local destination.
+func (a *App) toolCard(cn *conn, it func() *aiItem, tok theme.Tokens, m locales.Messages) {
+	card := func() agent.ToolCard { return it().tool }
+	ui.Column().Style(s.Width(s.Fill), s.Radius(theme.RadiusControl), s.Background(tok.Fill), s.BorderWidth(0.5), s.BorderColor(tok.Line), s.Overflow(s.Clip)).Children(func() {
+		ui.Row().Key("toolhead").Style(s.Padding(theme.Space(1)), s.Gap(theme.Space(2)), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+			liveIconButton(func() IconButton {
+				if it().open {
+					return IconButton{Icon: icons.Expand, Label: m.AiToolCollapse(), Active: true, Toggle: true, Size: Small}
+				}
+				return IconButton{Icon: icons.Collapse, Label: m.AiToolExpand(), Toggle: true, Size: Small}
+			}, func() {
+				it().open = !it().open
+			})
+			ui.Icon(icons.Skill.SVG).Style(s.Width(Small), s.Height(Small), s.NoShrink(true), s.TextColor(tok.TextMuted))
+			ui.Text(val(func() string { return toolName(m, card()) })).Style(s.FontWeight(600), s.FontSize(theme.Footnote), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
+			ui.Spacer()
+			anew(func() int {
+				switch card().Verdict {
+				case "auto", "full", "reviewer", "user":
+					return 1
+				}
+				return 0
+			}, func(v int) {
+				switch v {
+				case 1: // "auto", "full", "reviewer", "user"
+					ui.Text(val(func() string { return m.AiToolApproved(verdictText(m, card().Verdict)) })).Style(s.FontSize(theme.Caption), s.TextColor(tok.TextMuted), s.SingleLine(true), s.NoShrink(true))
+				}
+			})
+			status := func() string { v, _ := toolStatus(m, card(), tok); return v }
+			tint := func() s.Color { _, v := toolStatus(m, card(), tok); return v }
+			ui.Text(val(status)).Style(s.FontSize(theme.Caption), s.FontWeight(500), s.SingleLine(true), s.NoShrink(true), s.Dynamic(val(func() s.Attr { return s.TextColor(tint()) })))
 		})
-		if it.open {
-			a.toolDetails(c.Key("details"), cn, card, tok, m)
-		}
+		show(func() bool { return it().open }, func() {
+			anew(card, func(v agent.ToolCard) {
+				a.toolDetails(cn, v, tok, m)
+			})
+		})
 	})
+}
+
+func toolFailureText(m locales.Messages, card agent.ToolCard) string {
+	if card.Phase != "done" || card.Exit == 0 || card.Status == "cancel" || card.Status == "timeout" {
+		return ""
+	}
+	switch card.Verdict {
+	case "reject", "cancel", "timeout":
+		return ""
+	}
+	if card.Output != "" {
+		return toolOutput(m, card.Output)
+	}
+	return m.AiToolFailureNoDetail()
+}
+
+// toolFailureReason is the one line of a failure the footer shows, the
+// whole of it staying in the output above: the first line saying more
+// than the exit code, shortened.
+func toolFailureReason(text string) string {
+	exit := ""
+	for line := range strings.Lines(text) {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "":
+		case strings.HasPrefix(line, "exit code: "):
+			if exit == "" {
+				exit = line
+			}
+		default:
+			return clipPreview(line)
+		}
+	}
+	return clipPreview(exit)
 }
 
 func toolName(m locales.Messages, card agent.ToolCard) string {
@@ -67,7 +116,7 @@ func toolName(m locales.Messages, card agent.ToolCard) string {
 	return m.AiToolAction()
 }
 
-func toolStatus(m locales.Messages, card agent.ToolCard, tok theme.Tokens) (string, ui.Color) {
+func toolStatus(m locales.Messages, card agent.ToolCard, tok theme.Tokens) (string, s.Color) {
 	switch card.Status {
 	case "cancel":
 		return m.AiVerdictCancel(), tok.TextMuted
@@ -91,61 +140,73 @@ func toolStatus(m locales.Messages, card agent.ToolCard, tok theme.Tokens) (stri
 	return m.AiToolFailed(), tok.Danger
 }
 
-func (a *App) toolDetails(c *ui.Context, cn *conn, card agent.ToolCard, tok theme.Tokens, m locales.Messages) {
-	ui.Row(c).Padding(theme.Space(1), theme.Space(2)).Gap(theme.Space(2)).FillWidth().AlignItems(ui.Center).Children(func() {
-		ui.Text(c, riskText(m, card.Risk)).FontSize(theme.Caption).TextColor(riskTint(tok, card.Risk))
-		ui.Spacer(c)
-		if card.Command != "" {
-			a.codeActions(c, cn, card.Command, true, false, m)
-		}
-	})
+func (a *App) toolDetails(cn *conn, card agent.ToolCard, tok theme.Tokens, m locales.Messages) {
+	// An ACP agent's own tools are not graded: no risk to show for them.
+	if card.Risk != "" || card.Command != "" {
+		ui.Row().Style(s.Padding(theme.Space(1), theme.Space(2)), s.Gap(theme.Space(2)), s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+			if card.Risk != "" {
+				ui.Text(riskText(m, card.Risk)).Style(s.FontSize(theme.Caption), s.TextColor(riskTint(tok, card.Risk)))
+			}
+			ui.Spacer()
+			if card.Command != "" {
+				a.codeActions(cn, func() string { return card.Command }, true, func() bool { return false }, m)
+			}
+		})
+	}
 	what := card.Command
 	if what == "" {
 		what = card.Path
 	}
 	if what != "" {
-		toolDetailText(c, what, tok.Text, theme.Footnote)
+		toolDetailText(what, tok.Text, theme.Footnote)
 	}
 	if card.Dir != "" {
-		toolDetailText(c, card.Dir, tok.TextMuted, theme.Caption)
+		toolDetailText(card.Dir, tok.TextMuted, theme.Caption)
 	}
 	if card.Review != "" {
-		ui.Text(c.Key("review"), m.AiReviewNote()+": "+reviewNoteText(m, card.Review)).FontSize(theme.Caption).TextColor(tok.TextMuted).Padding(theme.Space(1), theme.Space(2))
+		ui.Text(m.AiReviewNote()+": "+reviewNoteText(m, card.Review)).Key("review").Style(s.FontSize(theme.Caption), s.TextColor(tok.TextMuted), s.Padding(theme.Space(1), theme.Space(2)))
 	}
 	if !card.Run && card.Refusal != "" {
-		toolDetailText(c, toolOutput(m, card.Refusal), tok.TextMuted, theme.Caption)
+		toolDetailText(toolOutput(m, card.Refusal), tok.TextMuted, theme.Caption)
 	}
 	if card.Diff != "" {
-		toolDetailText(c.Key("diff"), card.Diff, tok.Text, theme.Caption)
+		toolDetailText(card.Diff, tok.Text, theme.Caption)
 	}
 	if card.Output != "" && card.Phase == "done" {
-		gutterScroll(c, ui.Scroll(c.Key("out")).MaxHeight(220).FillWidth()).Children(func() {
-			toolDetailText(c, toolOutput(m, card.Output), tok.Text, theme.Caption)
+		gutterScroll(ui.ScrollView().Key("out").Style(s.MaxHeight(220), s.Width(s.Fill))).Children(func() {
+			toolDetailText(toolOutput(m, card.Output), tok.Text, theme.Caption)
 		})
 	}
-	where := m.AiWhereRemote(a.pv(cn.host.Label()))
-	if card.Where == string(policy.Local) {
-		where = m.AiWhereLocal()
+	where := func() string {
+		where := m.AiWhereRemote(a.pv(cn.host.Label()))
+		if card.Where == string(policy.Local) {
+			where = m.AiWhereLocal()
+		}
+		return where
 	}
-	ui.Row(c.Key("toolfoot")).Padding(theme.Space(1), theme.Space(2)).Gap(theme.Space(2)).FillWidth().Children(func() {
-		ui.Text(c, where).FontSize(theme.Caption).TextColor(tok.TextMuted).SingleLine().Shrink(1)
+	reason := toolFailureReason(toolFailureText(m, card))
+	ui.Row().Key("toolfoot").Style(s.Padding(theme.Space(1), theme.Space(2)), s.Gap(theme.Space(2)), s.Width(s.Fill)).Children(func() {
+		ui.Text(val(where)).Style(s.FontSize(theme.Caption), s.TextColor(tok.TextMuted), s.SingleLine(true), s.Shrink(1)).Tooltip(val(where))
+		if reason != "" {
+			ui.Text(reason).Style(s.FontSize(theme.Caption), s.TextColor(tok.Danger), s.SingleLine(true), s.Shrink(1), s.MinWidth(0)).Tooltip(reason)
+		}
 		if card.Phase == "done" && card.Run {
-			ui.Spacer(c)
+			ui.Spacer()
 			// What is typed into a terminal has no exit code to show.
 			if card.Exit >= 0 && card.Name != "terminal_send" && card.Name != "terminal_key" {
 				tint := tok.TextMuted
 				if card.Exit != 0 {
 					tint = tok.Danger
 				}
-				ui.Text(c, m.AiExit(strconv.Itoa(card.Exit))).FontSize(theme.Caption).TextColor(tint).SingleLine()
+				ui.Text(m.AiExit(strconv.Itoa(card.Exit))).Style(s.FontSize(theme.Caption), s.TextColor(tint), s.SingleLine(true))
 			}
-			ui.Text(c, m.AiDuration(strconv.FormatInt(card.DurMS, 10))).FontSize(theme.Caption).TextColor(tok.TextMuted).SingleLine()
+			ui.Text(m.AiDuration(strconv.FormatInt(card.DurMS, 10))).Style(s.FontSize(theme.Caption), s.TextColor(tok.TextMuted), s.SingleLine(true))
 		}
 	})
 }
 
-func toolDetailText(c *ui.Context, text string, tint ui.Color, size float32) {
-	ui.Box(c).FillWidth().Padding(theme.Space(1), theme.Space(2)).Selectable().Children(func() {
-		ui.Text(c, text).Font("monospace").FontSize(size).TextColor(tint)
+func toolDetailText(text string, tint s.Color, size float32) {
+	ui.Box().Style(s.Width(s.Fill), s.Padding(theme.Space(1), theme.Space(2))).Selectable().Children(func() {
+		ui.Text(text).Style(s.Font("monospace"), s.FontSize(size), s.TextColor(tint))
 	})
 }

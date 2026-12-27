@@ -2,10 +2,12 @@ package app
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/Licoy/sshyard/internal/cmdline"
+	"github.com/Licoy/sshyard/internal/keymap"
 	"github.com/Licoy/sshyard/internal/settings"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/internal/vt"
@@ -15,11 +17,10 @@ import (
 // A terminal completes the command typed at a shell's prompt as
 // settings.TerminalCompletion says: the rest of the newest command the
 // host's shell ran that starts as the line does shows dimmed after the
-// cursor, and → or End types it; the entries of the folder of the path
-// being typed list beside the cursor on the path list's shortcut, or by
-// themselves, ↑ and ↓ choosing and Enter or Tab typing the rest of the
-// name. Nothing reaches the shell before a key or a click accepts, and
-// Tab goes to the shell when no list shows.
+// cursor. The suggestion shortcut types the rest. The path list opens
+// beside the cursor on its shortcut or as the user types. ↑ and ↓ choose
+// an entry, and Enter or Tab types the rest of its name. Tab goes to the
+// shell unless the list takes it or it accepts a command suggestion.
 //
 // What is typed is read off the screen, as the line editor shows it: the
 // text of the cursor's line after the prompt, which is what was before
@@ -136,6 +137,54 @@ func readsLine(m vt.Modes, paste bool, reports, enterAt uint64, prompt string) b
 		return reports > enterAt
 	}
 	return cmdline.LooksLikePrompt(prompt)
+}
+
+// lineState is what the cursor's line holds, as far as the screen and the
+// keys typed since Enter tell.
+type lineState int
+
+const (
+	lineOther   lineState = iota // no shell's prompt, or a line typed at one
+	lineEmpty                    // a prompt with nothing typed after it
+	lineUnclear                  // maybe one: the prompt is not known as such
+)
+
+// lineState reads what the cursor's line holds now.
+func (s *termSuggest) lineState(t *vt.Terminal) lineState {
+	var snap vt.Snapshot
+	t.SnapshotInto(&snap, 0)
+	if snap.Modes.AltScreen || snap.Modes.Mouse != vt.MouseOff {
+		return lineOther
+	}
+	before, after, ok := snap.CursorText()
+	// a shell's right prompt aside
+	if !ok || after != "" && !strings.HasPrefix(after, "  ") {
+		return lineOther
+	}
+	return lineStateOf(before, s.prompt, s.typed)
+}
+
+// lineStateOf is the state of the line whose text before the cursor is
+// before, typed characters typed since Enter at prompt, "" when not known.
+func lineStateOf(before, prompt string, typed int) lineState {
+	text := strings.TrimRight(before, " ")
+	looks := cmdline.LooksLikePrompt(before)
+	switch {
+	case text == "":
+		return lineOther
+	case typed > 0 && prompt != "":
+		if before == prompt {
+			return lineEmpty
+		}
+		return lineOther
+	case text == ">":
+		return lineUnclear // a command going on over lines, or a bare prompt
+	case typed == 0 && looks:
+		return lineEmpty
+	case typed == 0 || looks:
+		return lineUnclear
+	}
+	return lineOther
 }
 
 // enabled reports whether the view completes at all.
@@ -333,7 +382,7 @@ func (l *pathList) shows() bool { return l.open && (len(l.shown) > 0 || !l.auto)
 // suggestKey takes a key for the completion, before the shell has it: the
 // path list's while it shows, and the keys accepting the suggestion while
 // one shows. It reports whether it took it.
-func (v *termView) suggestKey(k ui.Key, mods ui.Modifiers) bool {
+func (v *termView) suggestKey(goos string, k ui.Key, mods ui.Modifiers) bool {
 	s := &v.suggest
 	if !s.enabled() || v.fanout != nil || v.offset != 0 || v.preedit != "" {
 		return false
@@ -364,7 +413,7 @@ func (v *termView) suggestKey(k ui.Key, mods ui.Modifiers) bool {
 			return true
 		}
 	}
-	if !acceptsGhost(k, mods) {
+	if !acceptsGhost(goos, v.shortcuts, keymap.Combo{Key: k, Mods: mods}) {
 		return false
 	}
 	s.refresh(t)
@@ -375,10 +424,10 @@ func (v *termView) suggestKey(k ui.Key, mods ui.Modifiers) bool {
 	return true
 }
 
-// acceptsGhost reports the keys that type the rest of the command
-// suggested: →, End, and ⌘→ (the line's end).
-func acceptsGhost(k ui.Key, mods ui.Modifiers) bool {
-	return mods == 0 && (k == ui.KeyRight || k == ui.KeyEnd) || mods == ui.Super && k == ui.KeyRight
+// A recorded shortcut replaces all the default ways to accept a suggestion.
+func acceptsGhost(goos string, custom map[string]string, k keymap.Combo) bool {
+	key, changed := shortcutFor(goos, custom, actTermSuggest)
+	return key == k || !changed && slices.Contains(suggestionDefaults[1:], k)
 }
 
 // acceptPath types the rest of the name of the path list's entry i: a

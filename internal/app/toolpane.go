@@ -5,6 +5,7 @@ import (
 	"github.com/Licoy/sshyard/internal/settings"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/locales"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -21,7 +22,7 @@ import (
 func isTool(k layout.Kind) bool {
 	switch k {
 	case layout.Broadcast, layout.Logs, layout.Snippets, layout.History,
-		layout.Monitor, layout.Usage, layout.HostInfo, layout.Docker, layout.Tmux:
+		layout.Monitor, layout.Usage, layout.HostInfo, layout.Docker, layout.Tmux, layout.Services:
 		return true
 	}
 	return false
@@ -69,11 +70,18 @@ func (a *App) nameTools(m locales.Messages) {
 	a.toolNames[layout.HostInfo] = m.HostDetails()
 	a.toolNames[layout.Docker] = m.DockerManager()
 	a.toolNames[layout.Tmux] = m.TmuxManager()
+	a.toolNames[layout.Services] = m.SystemServices()
 }
 
 // ShowTool opens the tool pane of kind k in the active tab, or brings it
 // there, leaving it open when it already is.
 func (a *App) ShowTool(k layout.Kind) {
+	if k == layout.Files {
+		if a.tabPane(a.ws.ActiveTab(), k) == nil {
+			a.ToggleFiles()
+		}
+		return
+	}
 	if !a.toolHere(k) {
 		a.ToggleTool(k)
 	}
@@ -96,6 +104,15 @@ func (a *App) ToggleTool(k layout.Kind) {
 		at = t.Focus
 	}
 	if c := a.toolPane(k); c != nil {
+		// One of each in the app: from another window it comes here.
+		if src := a.winOf(c.id); src != nil && src != a.winState {
+			back := a.enter(src)
+			a.keepRailWidth(c)
+			back()
+			src.ws.Take(c.id)
+			a.placeTool(c, t, at, old, under)
+			return
+		}
 		if ct, _ := a.ws.Locate(c.id); ct == t || t == nil {
 			a.CloseSession(c.id)
 			return
@@ -116,6 +133,12 @@ func (a *App) ToggleTool(k layout.Kind) {
 	a.nextConn++
 	c := &conn{id: a.nextConn, kind: k}
 	a.conns[c.id] = c
+	a.placeTool(c, t, at, old, under)
+}
+
+// placeTool puts tool pane c, in no pane, beside the pane at of the active
+// tab t, or in a tab of its own when there is none.
+func (a *App) placeTool(c *conn, t *layout.Tab, at int, old, under *conn) {
 	if t == nil || !a.ws.Place(c.item(), at, layout.Right) {
 		a.ws.Open(c.item())
 	} else {
@@ -147,7 +170,7 @@ func (a *App) railOld(t *layout.Tab, k layout.Kind) *conn {
 		case c == nil:
 		case !railPane(c.kind):
 			session = true
-		case c.kind != k && !paneBusy(c) && (last == nil || c.id > last.id):
+		case c.kind != k && !paneBusy(c) && (c.fs == nil || len(c.fs.extUnsynced()) == 0) && (last == nil || c.id > last.id):
 			last = c
 		}
 	}
@@ -458,39 +481,40 @@ func (a *App) settleFocus(t *layout.Tab) {
 
 // toolPaneView is tool pane cn: its header, which drags it, with the
 // pane's own actions, over what it shows.
-func (a *App) toolPaneView(c *ui.Context, cn *conn, tok theme.Tokens, m locales.Messages) {
+func (a *App) toolPaneView(cn *conn, tok theme.Tokens, m locales.Messages) {
 	// Opened, or its tab chosen: the keyboard goes to its field, if any.
-	focus := a.focusReq == cn.id && a.page == pageWorkspace
-	if focus {
-		a.focusReq = 0
+	focus := func() bool { return a.focusReq == cn.id && a.page == pageWorkspace }
+	if cn.kind != layout.Broadcast {
+		when(focus, func() { a.focusReq = 0 })
 	}
-	lead := func() {}
-	var acts []barAction
+	lead, acts := func() {}, func() (acts []barAction) { return nil }
 	switch cn.kind {
 	case layout.Snippets:
-		lead, acts = a.snippetsHead(c, m, tok)
+		lead, _ = a.snippetsHead(m, tok)
+		acts = func() []barAction { _, acts := a.snippetsHead(m, tok); return acts }
 	case layout.History:
-		lead, acts = a.historyHead(c, m, tok)
+		lead, _ = a.historyHead(m, tok)
+		acts = func() []barAction { _, acts := a.historyHead(m, tok); return acts }
 	}
 	title := a.connLabel(cn)
-	a.paneHead(c, cn, m, func() {
-		softTile(c, kindIcon(cn.kind, true), tok.Accent, paneHeadIcon)
-		ui.Text(c, title).FontWeight(600).FontSize(theme.Footnote).SingleLine().Shrink(1).MinWidth(0)
+	a.paneHead(cn, m, func() {
+		softTile(kindIcon(cn.kind, true), tok.Accent, paneHeadIcon)
+		ui.Text(title).Style(s.FontWeight(600), s.FontSize(theme.Footnote), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
 		lead()
-	}, paneHeadIcon+8+titleRoom(c, title), acts, nil)
-	ui.Box(c).Height(1).Shrink(0).FillWidth().Background(tok.Line)
-	ui.Column(c.Key("body")).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
+	}, func() float32 { return paneHeadIcon + 8 + titleRoom(title) }, acts, nil)
+	ui.Box().Style(s.Height(1), s.NoShrink(true), s.Width(s.Fill), s.Background(tok.Line))
+	ui.Column().Key("body").Style(s.Grow(1), s.Shrink(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
 		switch cn.kind {
 		case layout.Broadcast:
-			a.broadcastPanel(c, m, tok, focus)
+			a.broadcastPanel(m, tok, focus)
 		case layout.Logs:
-			a.logPanel(c, m, tok)
+			a.logPanel(m, tok)
 		case layout.Snippets:
-			a.snippetsPanel(c, m, tok)
+			a.snippetsPanel(m, tok)
 		case layout.History:
-			a.historyPanel(c, m, tok)
+			a.historyPanel(m, tok)
 		default:
-			a.hostToolPanel(c, m, tok, cn.kind)
+			a.hostToolPanel(m, tok, cn.kind)
 		}
 	})
 }

@@ -13,8 +13,8 @@ import (
 
 	"github.com/Licoy/sshyard/internal/app"
 	"github.com/Licoy/sshyard/internal/awake"
-	"github.com/Licoy/sshyard/internal/gtkfix"
 	"github.com/Licoy/sshyard/internal/keychain"
+	"github.com/Licoy/sshyard/internal/launch"
 	"github.com/Licoy/sshyard/internal/macfix"
 	"github.com/Licoy/sshyard/internal/netwatch"
 	"github.com/Licoy/sshyard/internal/portable"
@@ -36,11 +36,27 @@ func themeSource(m theme.Mode) mygo.ThemeSource {
 	return mygo.ThemeSystem
 }
 
+// rdpWorkArea reads the monitor of the focused window, or the primary
+// display when the app has no focused window.
+func rdpWorkArea() (int, int, float64) {
+	var d mygo.Display
+	mygo.RunOnMain(func() {
+		if w := mygo.FocusedWindow(); w != nil {
+			d = mygo.Screen.DisplayMatching(w.Bounds())
+		} else {
+			d = mygo.Screen.PrimaryDisplay()
+		}
+	})
+	return d.WorkArea.Width, d.WorkArea.Height, d.ScaleFactor
+}
+
 // platform is the app's hooks into MyGo.
 func platform() app.Platform {
 	return app.Platform{
 		Post:           postUI,
 		ResolveStorage: storagePaths,
+		RDPWorkArea:    rdpWorkArea,
+		InstallStdLog:  true,
 		Version:        mygo.App.Version(),
 		Storage:        storage,
 		CacheDir:       cacheDir,
@@ -52,15 +68,23 @@ func platform() app.Platform {
 		CopySecret: func(text string) error {
 			return mygo.Clipboard.Write(transfer.TextData(text), mygo.ClipboardOptions{Concealed: true})
 		},
-		PickFile: func(title string) (string, error) {
-			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: title, ShowHiddenFiles: true})
+		PickFile: func(title string, extensions ...string) (string, error) {
+			var filters []mygo.FileFilter
+			if len(extensions) > 0 {
+				filters = []mygo.FileFilter{{Name: title, Extensions: extensions}}
+			}
+			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: title, Filters: filters, ShowHiddenFiles: true})
 			if err != nil || len(paths) == 0 {
 				return "", err
 			}
 			return paths[0], nil
 		},
-		PickFiles: func(title string) ([]string, error) {
-			return mygo.Dialog.Open(mygo.OpenDialogOptions{Title: title, Multiple: true, ShowHiddenFiles: true})
+		PickFiles: func(title string, extensions ...string) ([]string, error) {
+			var filters []mygo.FileFilter
+			if len(extensions) > 0 {
+				filters = []mygo.FileFilter{{Name: title, Extensions: extensions}}
+			}
+			return mygo.Dialog.Open(mygo.OpenDialogOptions{Title: title, Filters: filters, Multiple: true, ShowHiddenFiles: true})
 		},
 		SaveFile: func(title, path string) (string, error) {
 			return mygo.Dialog.Save(mygo.SaveDialogOptions{Title: title, DefaultPath: path, CreateDirectories: true})
@@ -72,11 +96,13 @@ func platform() app.Platform {
 			}
 			return paths[0], nil
 		},
-		OpenWith:     openWith,
-		OpenWindow:   openWindow,
-		WatchNetwork: netwatch.Watch,
-		Awake:        awake.System(),
-		WatchSleep:   watchSleep,
+		OpenWith:       openWith,
+		OpenWindow:     openWindow,
+		WatchNetwork:   netwatch.Watch,
+		Awake:          awake.System(),
+		WatchSleep:     watchSleep,
+		OpenAtLogin:    mygo.App.OpenAtLogin,
+		SetOpenAtLogin: mygo.App.SetOpenAtLogin,
 	}
 }
 
@@ -135,10 +161,12 @@ func setupStorage() {
 			if err := portable.Request(dir, !here); err != nil {
 				return err
 			}
-			mygo.App.Relaunch()
+			relaunch()
 			return nil
 		}}
 }
+
+func relaunch() { mygo.App.Relaunch(launch.RelaunchFlag) }
 
 func storagePaths() (app.StoragePaths, error) {
 	canonical, err := mygo.App.Path(mygo.PathUserData)
@@ -146,10 +174,18 @@ func storagePaths() (app.StoragePaths, error) {
 		return app.StoragePaths{}, err
 	}
 	dir := os.Getenv("SSHYARD_DATA_DIR")
+	var logsDir string
 	if dir == "" {
 		dir = canonical
+		if p, lerr := mygo.App.Path(mygo.PathLogs); lerr == nil && p != "" {
+			logsDir = p
+		} else {
+			logsDir = filepath.Join(canonical, "logs")
+		}
+	} else {
+		logsDir = filepath.Join(dir, "logs")
 	}
-	return app.StoragePaths{DataDir: dir, LockPath: filepath.Join(canonical, "secrets.lock"), Scope: mygo.App.Name()}, nil
+	return app.StoragePaths{DataDir: dir, LogsDir: logsDir, LockPath: filepath.Join(canonical, "secrets.lock"), Scope: mygo.App.Name()}, nil
 }
 
 // updatePlugin is the update window, which checks soon after launch and
@@ -180,37 +216,84 @@ func windowVibrancy() mygo.Vibrancy {
 // bar: on Linux and Windows. macOS keeps its traffic lights.
 func ownWindowButtons() bool { return runtime.GOOS != "darwin" }
 
+// The platform is installed before newDesktop runs. Resolve its receiver
+// on the UI thread when the shortcut actually fires.
+func welcomeClose(goos string, current func() *desktop) func() {
+	if goos != "darwin" {
+		return nil
+	}
+	return func() { current().hide(hideMain) }
+}
+
 // appMenu is MyGo's default menu bar (macOS) with Close Window on ⇧⌘W:
 // ⌘W closes the focused pane, as in Terminal, and the menu would take it
-// before the window does.
+// before the window does. The View menu leaves out the page's items
+// (reload and zoom): a window of native UI has no page, so they do
+// nothing, yet the menu would take ⌘R (reconnect) and ⌘=, ⌘- and ⌘0 (the
+// app's zoom) before the window does.
 func appMenu() *mygo.Menu {
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Role: mygo.RoleAppMenu},
 		{Role: mygo.RoleFileMenu, Submenu: []*mygo.MenuItem{{Role: mygo.RoleClose, Accelerator: "CmdOrCtrl+Shift+W"}}},
 		{Role: mygo.RoleEditMenu},
-		{Role: mygo.RoleViewMenu},
+		{Role: mygo.RoleViewMenu, Submenu: []*mygo.MenuItem{{Role: mygo.RoleToggleDevTools}, mygo.Separator(), {Role: mygo.RoleToggleFullScreen}}},
 		{Role: mygo.RoleWindowMenu},
 	})
 }
 
+func commandLineLaunch(args []string, wd string) func(*app.App) {
+	request, connect, err := launch.Connect(args)
+	if !connect {
+		dir := launch.Dir(args, wd)
+		return func(a *app.App) { a.SetLaunchDir(dir) }
+	}
+	if err != nil {
+		return (*app.App).SetLaunchConnectError
+	}
+	return func(a *app.App) {
+		if request.IgnoredOptions != 0 {
+			log.Printf("sshyard: command-line SSH connection ignored %d unknown PuTTY option(s)", request.IgnoredOptions)
+		}
+		a.SetLaunchConnect(request, wd)
+	}
+}
+
 func main() {
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
+	wd, _ := os.Getwd()
+	startupLaunch := commandLineLaunch(os.Args[1:], wd)
+	// MyGo's updater relaunches with the current arguments by default.
+	// The command line belongs to this launch and has now been consumed.
+	os.Args = os.Args[:1]
 	setupStorage()
 	mygo.Use(updatePlugin())
 	if runtime.GOOS == "darwin" {
 		mygo.App.SetMenu(appMenu())
 	}
+	var a *app.App
+	var d *desktop
+	// MyGo delivers both open callbacks on the main thread. Hold requests
+	// that arrive before there is an App to receive them.
+	var earlyLaunches []func(*app.App)
+	submitLaunch := func(action func(*app.App)) {
+		if a == nil {
+			earlyLaunches = append(earlyLaunches, action)
+			return
+		}
+		if d != nil {
+			d.show()
+		}
+		action(a)
+	}
 	mygo.App.WhenReady(func() {
-		// Linux: size the window buttons' bar to its buttons, and keep text
-		// in its color with cairo before 1.17.8 (see gtkfix).
-		gtkfix.Apply()
-		gtkfix.TextColor()
 		// Startup failures are presented with safe, localized diagnostics in the UI.
-		var d *desktop
 		p := platform()
 		p.SetTrayIcon = func(style string) error { return d.setTrayIcon(style) }
 		p.SetRememberLayout = changeRememberLayout
 		p.Notify = showNotification
-		p.Relaunch = func() { mygo.App.Relaunch() }
+		p.Relaunch = relaunch
 		p.MainWindowBackground = func() bool {
 			return d != nil && (!mygo.App.IsActive() || !d.window.IsFocused() || !d.window.IsVisible() || d.window.IsMinimized())
 		}
@@ -218,37 +301,47 @@ func main() {
 			d.show()
 			d.window.Focus()
 		}
-		a, _ := app.New(p)
+		p.HideMainWindow = welcomeClose(runtime.GOOS, func() *desktop { return d })
+		p.MainWindowPosition = func() (x, y int) {
+			mygo.RunOnMain(func() { x, y = d.window.Position() })
+			return x, y
+		}
+		a, _ = app.New(p)
+		startupLaunch(a)
+		startupLaunch = nil
+		for _, action := range earlyLaunches {
+			action(a)
+		}
+		earlyLaunches = nil
 		installWindowStates(a)
 		mygo.App.OnQuit(a.Close)
 		prepareWindowState("main")
-		w := mygo.NewWindow(mygo.WindowOptions{
-			Title:     "SSHYard",
-			Width:     1200,
-			Height:    760,
-			MinWidth:  820,
-			MinHeight: 520,
-			StateKey:  "main",
-			// One unified toolbar: the page draws the title area, the
-			// window controls sit over it, inset on macOS.
-			TitleBarStyle:        mygo.TitleBarHiddenInset,
-			TitleBarHeight:       40,
-			TrafficLightPosition: &mygo.Point{X: 14, Y: 13},
-			// Linux and Windows: the title bar draws the window's
-			// buttons, in the app's look (app.WindowControls).
-			HideWindowButtons: ownWindowButtons(),
-			// The sidebar's glass: the system's material on macOS, where
-			// the sidebar leaves its fill clear; a solid fill elsewhere.
-			Vibrancy:        windowVibrancy(),
+		opts := mygo.WindowOptions{
+			Title:           "SSHYard",
+			Width:           1200,
+			Height:          760,
+			MinWidth:        820,
+			MinHeight:       520,
+			StateKey:        "main",
 			BackgroundColor: "light-dark(#EDEDF0,#28282A)",
 			// Native UI only: no web view anywhere in SSHYard.
 			Content: ui.View(a.View),
-		})
+		}
+		applyWorkspaceChrome(&opts, windowFrameless())
+		// Started at login: in the tray, unless the window was asked for.
+		atLogin := mygo.App.WasOpenedAtLogin()
+		opts.Hidden = atLogin && !a.Settings().LoginShowWindow
+		w := mygo.NewWindow(opts)
+		if runtime.GOOS == "windows" {
+			a.WatchTabKeys(w.NativeHandle())
+		}
 		rememberWindow(w, "main")
 		// macOS: right clicks over the title bar reach the tabs (see macfix),
 		// once the window has made MyGo's view class.
 		macfix.TitleBarClicks()
 		d = newDesktop(a, w)
+		watchDesktopScreen(w, a.MainFullScreen, &d.fullScreen)
+		d.startInTray(atLogin)
 		a.Start()
 		go updater.CleanLeftovers()
 		mygo.App.OnDidResignActive(a.NotifyPendingApprovals)
@@ -272,6 +365,12 @@ func main() {
 			w.OnMaximize(func() { a.SetMaximized(true) })
 			w.OnUnmaximize(func() { a.SetMaximized(false) })
 		}
+	})
+	mygo.App.OnOpenFile(func(dir string) {
+		submitLaunch(func(a *app.App) { a.SetLaunchDir(dir) })
+	})
+	mygo.App.OnSecondInstance(func(args []string, wd string) {
+		submitLaunch(commandLineLaunch(args, wd))
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)

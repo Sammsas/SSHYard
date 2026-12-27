@@ -45,10 +45,13 @@ func load(name string) *Icon {
 var (
 	Host         = load("server-line")
 	Add          = load("add-line")
+	Services     = load("list-settings-line")
+	ServicesOn   = load("list-settings-fill")
 	Settings     = load("settings-3-line")
 	SettingsOn   = load("settings-3-fill")
 	Star         = load("star-line")
 	StarOn       = load("star-fill")
+	DragHandle   = load("draggable")
 	Folder       = load("folder-3-line")
 	FolderOn     = load("folder-3-fill")
 	File         = load("file-3-line")
@@ -91,6 +94,7 @@ var (
 	PathList     = load("folder-open-line")
 	Paste        = load("clipboard-line")
 	InstallKey   = load("shield-check-line")
+	OTP          = InstallKey
 	Proxy        = load("global-line")
 	JumpHost     = load("route-line")
 	Quick        = load("flashlight-line")
@@ -107,6 +111,10 @@ var (
 	EditFileOn   = load("file-edit-fill")
 	OpenWith     = load("external-link-line")
 	OpenWithApp  = load("apps-line")
+	ExternalEdit = load("edit-box-line")
+	MoveUp       = load("arrow-up-line")
+	MoveDown     = load("arrow-down-line")
+	ShowHidden   = load("eye-line")
 	CopyPath     = load("file-copy-line")
 	Chmod        = load("lock-line")
 	Lock         = load("lock-line")
@@ -139,7 +147,6 @@ var (
 	Received     = load("arrow-down-line")
 	Uptime       = load("time-line")
 	Renewal      = load("calendar-schedule-line")
-	Load         = load("speed-up-line")
 	Privacy      = load("eye-off-line")
 	PrivacyOn    = load("eye-off-fill")
 	Transfers    = Network
@@ -147,61 +154,72 @@ var (
 	LocalShell   = load("terminal-window-line")
 	TelnetHost   = load("terminal-line")
 	SerialHost   = load("usb-line")
-	SendBreak    = load("pause-circle-line")
+	// RDPHost is a remote desktop (RDP) host; Desktop its pane.
+	RDPHost = load("computer-line")
+	// ADBHost is an Android device reached with ADB.
+	ADBHost   = load("android-line")
+	Desktop   = load("computer-line")
+	DesktopOn = load("computer-fill")
+	// SendKeys sends a key combination the local system keeps, such as Ctrl+Alt+Del.
+	SendKeys  = load("keyboard-line")
+	SendBreak = load("pause-circle-line")
 	// The window's own buttons, where the view draws them (Linux, Windows).
-	WinMinimize = load("subtract-line")
-	WinMaximize = load("checkbox-blank-line")
-	WinRestore  = load("checkbox-multiple-blank-line")
-	More        = load("more-line")
-	Usage       = load("bar-chart-horizontal-line")
-	UsageOn     = load("bar-chart-horizontal-fill")
-	Docker      = load("ship-2-line")
-	DockerOn    = load("ship-2-fill")
-	Tmux        = load("stack-line")
-	TmuxOn      = load("stack-fill")
-	Detach      = load("logout-box-r-line")
-	OpenInTab   = load("window-line")
-	AppWindow   = OpenInTab
-	Duplicate   = WinRestore
-	Locate      = load("focus-3-line")
-	Halt        = load("stop-line")
-	Logs        = load("file-list-3-line")
-	Backup      = load("safe-2-line")
-	Update      = load("download-cloud-2-line")
-	GitHub      = load("github-line")
-	Feedback    = load("feedback-line")
-	QQ          = load("qq-line")
-	Check       = load("check-line")
-	MoveTo      = load("folder-transfer-line")
-	Submenu     = load("arrow-right-s-line")
-	Next        = Submenu
-	GroupClosed = Submenu
-	Previous    = load("arrow-left-s-line")
-	Copy        = load("file-copy-2-line")
-	Compress    = load("file-zip-line")
-	Extract     = load("inbox-unarchive-line")
-	Image       = load("image-line")
-	SelectAll   = load("checkbox-multiple-line")
-	MultiSelect = SelectAll
-	CollapseAll = load("collapse-diagonal-line")
-	ExpandAll   = load("expand-diagonal-line")
-	Send        = load("send-plane-2-line")
-	Model       = load("brain-line")
-	Thinking    = load("lightbulb-line")
-	Attach      = load("attachment-line")
-	FilePDF     = load("file-pdf-2-line")
-	FileText    = load("file-text-line")
-	FileTextOn  = load("file-text-fill")
-	FileCode    = load("file-code-line")
-	MCP         = load("plug-line")
-	API         = load("code-s-slash-line")
-	Skill       = load("tools-line")
-	Certificate = load("shield-keyhole-line")
-	HostKey     = load("shield-keyhole-line")
-	Record      = load("record-circle-line")
-	RecordOn    = load("record-circle-fill")
-	Reset       = load("arrow-go-back-line")
-	Command     = load("command-line")
+	WinMinimize  = load("subtract-line")
+	WinMaximize  = load("checkbox-blank-line")
+	WinRestore   = load("checkbox-multiple-blank-line")
+	More         = load("more-line")
+	Usage        = load("bar-chart-horizontal-line")
+	UsageOn      = load("bar-chart-horizontal-fill")
+	Docker       = load("ship-2-line")
+	DockerOn     = load("ship-2-fill")
+	Tmux         = load("stack-line")
+	TmuxOn       = load("stack-fill")
+	Detach       = load("logout-box-r-line")
+	OpenInTab    = load("window-line")
+	AppWindow    = OpenInTab
+	NewWindow    = OpenInTab
+	ToWindow     = load("share-box-line")
+	Duplicate    = WinRestore
+	Locate       = load("focus-3-line")
+	Halt         = load("stop-line")
+	Logs         = load("file-list-3-line")
+	Backup       = load("safe-2-line")
+	Update       = load("download-cloud-2-line")
+	GitHub       = load("github-line")
+	Feedback     = load("feedback-line")
+	QQ           = load("qq-line")
+	Check        = load("check-line")
+	MoveTo       = load("folder-transfer-line")
+	Submenu      = load("arrow-right-s-line")
+	Next         = Submenu
+	GroupClosed  = Submenu
+	Previous     = load("arrow-left-s-line")
+	Copy         = load("file-copy-2-line")
+	Compress     = load("file-zip-line")
+	Extract      = load("inbox-unarchive-line")
+	Image        = load("image-line")
+	SelectAll    = load("checkbox-multiple-line")
+	MultiSelect  = SelectAll
+	CollapseAll  = load("collapse-diagonal-line")
+	ExpandAll    = load("expand-diagonal-line")
+	Send         = load("send-plane-2-line")
+	Model        = load("brain-line")
+	Thinking     = load("lightbulb-line")
+	Attach       = load("attachment-line")
+	FilePDF      = load("file-pdf-2-line")
+	FileText     = load("file-text-line")
+	FileTextOn   = load("file-text-fill")
+	FileCode     = load("file-code-line")
+	MCP          = load("plug-line")
+	API          = load("code-s-slash-line")
+	Skill        = load("tools-line")
+	AllowedHosts = load("shield-check-line")
+	Certificate  = load("shield-keyhole-line")
+	HostKey      = load("shield-keyhole-line")
+	Record       = load("record-circle-line")
+	RecordOn     = load("record-circle-fill")
+	Reset        = load("arrow-go-back-line")
+	Command      = load("command-line")
 	// Broadcast sends a command to several terminals at once.
 	Broadcast   = load("broadcast-line")
 	BroadcastOn = load("broadcast-fill")
@@ -214,6 +232,9 @@ var (
 	ModeFull   = load("lock-unlock-line")
 )
 
+// ContainerFiles browses the files inside a Docker container.
+var ContainerFiles = Folder
+
 // Cloud backup: the section, backing up to a place, restoring from it,
 // and the kinds of place.
 var (
@@ -223,6 +244,15 @@ var (
 	BackupWebDAV  = Host
 	BackupS3      = load("database-2-line")
 	BackupGist    = GitHub
+	BackupFolder  = MoveTo
+	// GistTokenFromCLI reads a gist place's token from GitHub CLI.
+	GistTokenFromCLI = Terminal
+)
+
+// Local drive kinds on Windows.
+var (
+	RemovableDrive = SerialHost
+	NetworkDrive   = Cloud
 )
 
 // HostIcon is an icon a host can be given, by the key it is saved under.

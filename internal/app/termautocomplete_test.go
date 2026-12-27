@@ -34,14 +34,14 @@ func TestTerminalAutocompleteSuggestionsAndCompletion(t *testing.T) {
 	_ = sh.take()
 
 	// Execute a command first; host history should not be matched in autocomplete.
-	cn.tv.input(ui.InputEvent{Kind: ui.InputText, Text: "apt install -y htop"}, a.svc)
-	cn.tv.input(ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyEnter}, a.svc)
+	cn.tv.input(inputEvent{Kind: inputText, Text: "apt install -y htop"}, nil)
+	cn.tv.input(inputEvent{Kind: inputKeyDown, Key: ui.KeyEnter}, nil)
 	readExactly(t, tt, sh, "apt install -y htop\r")
 
 	// Typing "apt" opens the floating autocomplete list with snippets and Linux subcommands only.
-	cn.tv.input(ui.InputEvent{Kind: ui.InputText, Text: "apt"}, a.svc)
+	cn.tv.input(inputEvent{Kind: inputText, Text: "apt"}, nil)
 	readExactly(t, tt, sh, "apt")
-	tt.Frame()
+	frame(tt)
 	if !cn.tv.acOpen() {
 		t.Fatal("expected autocomplete popup to be open after typing 'apt'")
 	}
@@ -73,40 +73,40 @@ func TestTerminalAutocompleteSuggestionsAndCompletion(t *testing.T) {
 	// Navigate to "apt update" with KeyDown and press Enter to complete it into the terminal.
 	idx := slices.Index(cmds, "apt update")
 	for range idx + 1 {
-		cn.tv.input(ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyDown}, a.svc)
+		cn.tv.input(inputEvent{Kind: inputKeyDown, Key: ui.KeyDown}, nil)
 	}
 	if cn.tv.acIndex != idx || !cn.tv.acTouched {
 		t.Fatalf("acIndex = %d (want %d), acTouched = %v (want true)", cn.tv.acIndex, idx, cn.tv.acTouched)
 	}
-	cn.tv.input(ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyEnter}, a.svc)
+	cn.tv.input(inputEvent{Kind: inputKeyDown, Key: ui.KeyEnter}, nil)
 	readExactly(t, tt, sh, " update")
 	if !strings.EqualFold(cn.tv.inputBuf, "apt update") {
 		t.Fatalf("inputBuf after Enter completion = %q, want %q", cn.tv.inputBuf, "apt update")
 	}
 
 	// Mouse click on a suggestion in the floating list also completes it into the terminal.
-	tt.Frame()
+	frame(tt)
 	mustClick(t, tt, "apt update && apt list --upgradable")
 	readExactly(t, tt, sh, " && apt list --upgradable")
 
 	// Pressing Tab sends a literal tab to the shell instead of completing from the floating popup.
-	cn.tv.input(ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyEnter}, a.svc)
+	cn.tv.input(inputEvent{Kind: inputKeyDown, Key: ui.KeyEnter}, nil)
 	readExactly(t, tt, sh, "\r")
-	cn.tv.input(ui.InputEvent{Kind: ui.InputText, Text: "apt"}, a.svc)
+	cn.tv.input(inputEvent{Kind: inputText, Text: "apt"}, nil)
 	readExactly(t, tt, sh, "apt")
-	cn.tv.input(ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyTab}, a.svc)
+	cn.tv.input(inputEvent{Kind: inputKeyDown, Key: ui.KeyTab}, nil)
 	readExactly(t, tt, sh, "\t")
 	if cn.tv.acOpen() {
 		t.Fatal("autocomplete popup should reset after Tab passes through to terminal")
 	}
 
 	// Pressing Escape dismisses the floating popup.
-	cn.tv.input(ui.InputEvent{Kind: ui.InputText, Text: "docker"}, a.svc)
+	cn.tv.input(inputEvent{Kind: inputText, Text: "docker"}, nil)
 	readExactly(t, tt, sh, "docker")
 	if !cn.tv.acOpen() {
 		t.Fatal("expected autocomplete popup to open after typing 'docker'")
 	}
-	cn.tv.input(ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyEscape}, a.svc)
+	cn.tv.input(inputEvent{Kind: inputKeyDown, Key: ui.KeyEscape}, nil)
 	if cn.tv.acOpen() {
 		t.Fatal("autocomplete popup still open after Escape")
 	}

@@ -94,7 +94,7 @@ func TestBackupRoundTrip(t *testing.T) {
 	if dst.backup == nil || !dst.backup.restore {
 		t.Fatal("restore sheet did not open")
 	}
-	tt.Frame()
+	frame(tt)
 	if !tt.HasText("Restore from Backup") || !tt.HasText(filepath.Base(path)) {
 		t.Fatalf("restore sheet texts %q", tt.Texts())
 	}
@@ -129,7 +129,7 @@ func TestBackupRoundTrip(t *testing.T) {
 	if s.SidebarWidth == 300 {
 		t.Fatal("this device's sidebar width was replaced")
 	}
-	tt.Frame()
+	frame(tt)
 	if !tt.HasText(en.BackupRestored(1, 2)) {
 		t.Fatalf("no success toast; texts %q", tt.Texts())
 	}
@@ -165,18 +165,18 @@ func TestBackupWithoutSecrets(t *testing.T) {
 func TestBackupPasswordChecks(t *testing.T) {
 	a, tt, dir := backupApp(t)
 	a.openSettings(prefBackup)
-	tt.Frame()
+	frame(tt)
 	mustClick(t, tt, en.ExportEllipsis())
-	tt.Frame()
+	frame(tt)
 	if a.backup == nil || !a.backup.secrets {
 		t.Fatal("export sheet did not open with secrets on")
 	}
 	// The first field takes typing at once.
 	for range 3 {
-		tt.Frame()
+		frame(tt)
 	}
 	tt.Type("short")
-	tt.Frame()
+	frame(tt)
 	if a.backup.password != "short" {
 		t.Fatalf("typed into the password field, it holds %q", a.backup.password)
 	}
@@ -211,7 +211,7 @@ func TestRestoreWrongPassword(t *testing.T) {
 func TestRestoreNotABackup(t *testing.T) {
 	a, tt, _ := backupApp(t)
 	a.openRestore(en, "/tmp/hosts.json", []byte(`{"hosts":[]}`), nil)
-	tt.Frame()
+	frame(tt)
 	if a.backup != nil || !tt.HasText(en.BackupOpenFailed("hosts.json", en.BackupNotBackup())) {
 		t.Fatalf("texts %q", tt.Texts())
 	}
@@ -300,6 +300,104 @@ func TestMergeSettings(t *testing.T) {
 	}
 	if len(out.AIConsentHosts) != 2 {
 		t.Fatalf("consent %v", out.AIConsentHosts)
+	}
+}
+
+func TestRestoreKeepsLocalDownloadDir(t *testing.T) {
+	local, foreign := t.TempDir(), t.TempDir()
+	for _, tc := range []struct {
+		name     string
+		localDir string
+		incoming string
+	}{
+		{name: "configured", localDir: local, incoming: foreign},
+		{name: "default", incoming: foreign},
+		{name: "legacy", localDir: local},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := newTestApp(t)
+			s := a.settings
+			s.DownloadDir, s.FilesLocalDir = tc.localDir, tc.localDir
+			if err := a.ApplySettings(s); err != nil {
+				t.Fatal(err)
+			}
+			incoming := settings.Default()
+			incoming.DownloadDir, incoming.FilesLocalDir, incoming.KeepAliveSeconds = tc.incoming, tc.incoming, 77
+			encoded, err := json.Marshal(backupPayload{Settings: incoming})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := unpackBackup(encoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.restoreBackup(en, p); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := settings.Load(filepath.Join(a.p.DataDir, "settings.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.FilesLocalDir != tc.localDir {
+				t.Fatalf("saved last folder %q, want %q", saved.FilesLocalDir, tc.localDir)
+			}
+			if saved.DownloadDir != tc.localDir || saved.KeepAliveSeconds != 77 {
+				t.Fatalf("saved directory %q, want %q; keep-alive %d, want 77", saved.DownloadDir, tc.localDir, saved.KeepAliveSeconds)
+			}
+		})
+	}
+}
+
+func TestRestoreKeepsLocalTermXferDownloadDir(t *testing.T) {
+	local, foreign := t.TempDir(), t.TempDir()
+	a, _ := newTestApp(t)
+	s := a.settings
+	s.TerminalTransfer.DownloadDir = local
+	if err := a.ApplySettings(s); err != nil {
+		t.Fatal(err)
+	}
+	incoming := settings.Default()
+	incoming.SetTrzszEnabled(false)
+	incoming.TerminalTransfer.DropProtocol = settings.TermDropZmodem
+	incoming.TerminalTransfer.RzArgs = "-Ebe"
+	incoming.TerminalTransfer.DownloadDir = foreign
+	encoded, err := json.Marshal(backupPayload{Settings: incoming})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := unpackBackup(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.restoreBackup(en, p); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := settings.Load(filepath.Join(a.p.DataDir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.TerminalTransfer.DownloadDir != local {
+		t.Fatalf("terminal download dir %q, want local %q", saved.TerminalTransfer.DownloadDir, local)
+	}
+	if !saved.ZmodemEnabled() || saved.TrzszEnabled() || saved.EffectiveDropProtocol() != settings.TermDropZmodem || saved.TerminalTransfer.RzArgs != "-Ebe" {
+		t.Fatalf("restored terminal transfer settings %+v", saved.TerminalTransfer)
+	}
+
+	// Legacy backup with terminalTransfers=false keeps both protocols disabled.
+	legacyJSON := []byte(`{"settings":{"terminalTransfers":false}}`)
+	p, err = unpackBackup(legacyJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.restoreBackup(en, p); err != nil {
+		t.Fatal(err)
+	}
+	saved, err = settings.Load(filepath.Join(a.p.DataDir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ZmodemEnabled() || saved.TrzszEnabled() || saved.TerminalTransfer.DownloadDir != local {
+		t.Fatalf("legacy restore z=%v t=%v dir=%q", saved.ZmodemEnabled(), saved.TrzszEnabled(), saved.TerminalTransfer.DownloadDir)
 	}
 }
 

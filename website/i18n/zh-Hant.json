@@ -42,8 +42,6 @@
     "hint": "↑↓ 切換 · ↵ 選取 · esc 關閉"
   },
   "hero": {
-    "release": "版本 {version}",
-    "release_link": "更新內容",
     "title": [
       "SSH、SFTP 與 AI",
       "盡在一個原生用戶端"
@@ -366,7 +364,7 @@
       ],
       [
         "平台",
-        "macOS 12 以上（Apple 晶片與 Intel）、Windows 與 Linux（x64 與 Arm64）"
+        "macOS 13 以上（Apple 晶片與 Intel）、Windows 與 Linux（x64 與 Arm64）"
       ],
       [
         "介面",
@@ -374,7 +372,7 @@
       ],
       [
         "連線方式",
-        "SSH、SFTP / SCP、Telnet、序列埠與本機終端機"
+        "SSH、SFTP / SCP、Telnet、RDP 遠端桌面、序列埠與本機終端機"
       ],
       [
         "下載大小",
@@ -394,7 +392,7 @@
       ],
       [
         "遷移",
-        "SSH 設定、十種常見用戶端與文字批次匯入"
+        "SSH 設定、十一種常見用戶端與文字批次匯入"
       ],
       [
         "AI 服務",
@@ -480,7 +478,7 @@
         "title": "從其他用戶端遷移",
         "text": "帶上你在其他 SSH 用戶端裡儲存的工作階段。",
         "points": [
-          "支援 Xshell、MobaXterm、PuTTY 等十種用戶端",
+          "支援 Xshell、MobaXterm、PuTTY 等十一種用戶端",
           "貼上文字批次匯入主機",
           "匯入前在表格中逐項預覽和修改"
         ]
@@ -541,32 +539,44 @@
   },
   "tour": {
     "title": "看看實際效果",
-    "lead": "以下為 SSHYard 深色模式截圖。",
+    "lead": "以下為 SSHYard 深色與淺色模式截圖。",
     "tabs": "截圖",
     "items": [
       {
-        "key": "terminal",
-        "label": "終端機與 AI",
-        "caption": "AI 助理檢查主機的記憶體使用量並以表格回報，終端機就在一旁。",
-        "alt": "SSHYard 視窗：左側是終端機，右側 AI 助理正在回報記憶體使用情況"
-      },
-      {
-        "key": "sftp",
-        "label": "SFTP",
-        "caption": "在終端機旁瀏覽和編輯遠端檔案，傳輸在背景進行。",
-        "alt": "SSHYard 的 SFTP 檔案管理器與終端機並排顯示"
-      },
-      {
         "key": "monitor",
         "label": "系統監視",
-        "caption": "即時檢視已連線主機的 CPU、記憶體、磁碟和網路數據。",
-        "alt": "SSHYard 系統監視，顯示 CPU、記憶體、磁碟和網路圖表"
+        "caption": "在終端機旁的窗格中即時檢視主機的 CPU、記憶體、網路和磁碟，狀態列也有摘要。",
+        "alt": "SSHYard：左側是終端機，右側是系統監視窗格"
       },
       {
-        "key": "settings",
-        "label": "AI 設定",
-        "caption": "選擇 AI 服務和模型、審核模型，以及助理可以自主執行到什麼程度。",
-        "alt": "SSHYard AI 助理設定，列出服務供應商與模型"
+        "key": "general",
+        "label": "設定",
+        "caption": "在英文、簡體中文、繁體中文、韓文和日文之間切換，並設定視窗、系統匣和更新的行為。",
+        "alt": "SSHYard 淺色模式下的一般設定，語言選單已展開"
+      },
+      {
+        "key": "acp",
+        "label": "ACP 代理程式",
+        "caption": "自動偵測本機的 Claude Code、Codex 等 ACP 代理程式，與內建助理一樣使用。",
+        "alt": "SSHYard AI 助理設定中的「設定 ACP 代理程式」對話框，列出 Claude Code、Codex 和 Grok"
+      },
+      {
+        "key": "mcp",
+        "label": "MCP / Skill",
+        "caption": "讓本機的 AI 代理程式透過開放 API、MCP 或 Skill 使用你的主機，憑權杖存取，還可限定允許的主機。",
+        "alt": "SSHYard 的 MCP / Skill 設定，包含開放 API、允許的主機、MCP 端點和 Skill"
+      },
+      {
+        "key": "panes",
+        "label": "分割窗格",
+        "caption": "在一個分頁裡分出多個終端機、SFTP 檔案和本地終端機，拖曳窗格即可調整版面。",
+        "alt": "SSHYard 分頁分為兩個 SSH 終端機、SFTP 檔案清單和本地終端機"
+      },
+      {
+        "key": "terminal",
+        "label": "終端機與 AI",
+        "caption": "終端機裡執行著 top，AI 助理在一旁檢查主機負載和記憶體並以表格回報。",
+        "alt": "SSHYard：左側是終端機（其中一個執行 top），右側 AI 助理正在回報主機資源使用情況"
       }
     ],
     "zoom": "放大截圖",
@@ -602,7 +612,6 @@
       "deny": "拒絕",
       "reviewed": "審核模型已批准",
       "ran": "未詢問直接執行",
-      "full_bar": "完全允許 — 所有操作不再詢問",
       "denied": "已拒絕，沒有執行任何操作",
       "reviewing": "審核模型正在檢查…",
       "replay": "重新播放"
@@ -729,7 +738,7 @@
     "platforms": {
       "macos": {
         "name": "macOS",
-        "req": "macOS 12 以上 · 已簽署並通過公證",
+        "req": "macOS 13 以上 · 已簽署並通過公證",
         "description": "下載 macOS 版 SSHYard {version}：適用於 Apple 晶片和 Intel Mac 的已簽署、已公證 DMG。內建 AI 助理的免費 SSH / SFTP 用戶端。",
         "files": {
           "mac_arm64": "Apple 晶片",
@@ -759,7 +768,7 @@
       },
       "linux": {
         "name": "Linux",
-        "req": "x64（amd64）或 Arm64（aarch64）· .deb 套件或 .tar.gz 壓縮檔",
+        "req": "x64（amd64）或 Arm64（aarch64）· .deb 套件或 .tar.gz 壓縮檔 · 需要 GTK 4.14 以上",
         "description": "下載 Linux x64 與 Arm64 版 SSHYard {version}，提供 .deb 套件和 .tar.gz 壓縮檔。內建 AI 助理的免費 SSH / SFTP 用戶端。",
         "files": {
           "linux_deb": "x64 .deb 套件",
@@ -788,7 +797,7 @@
       },
       {
         "q": "SSHYard 支援哪些系統？",
-        "a": "支援 macOS 12 以上（Apple 晶片和 Intel Mac）、Windows x64 與 Arm64，以及 Linux x64 與 Arm64（提供 .deb 套件和 .tar.gz 壓縮檔）。"
+        "a": "支援 macOS 13 以上（Apple 晶片和 Intel Mac）、Windows x64 與 Arm64，以及 Linux x64 與 Arm64（提供 .deb 套件和 .tar.gz 壓縮檔）。"
       },
       {
         "q": "SSHYard 是用 Electron 或 WebView 做的嗎？",
@@ -812,7 +821,7 @@
       },
       {
         "q": "除了 SSH，還能連接什麼？",
-        "a": "還支援 Telnet、序列埠（COM）和本機終端機，Windows 上的本機終端機可選 PowerShell、CMD、Git Bash 與 WSL。伺服器沒有 SFTP 時，檔案面板會自動改用 SCP。"
+        "a": "還支援 Telnet、Windows 遠端桌面（RDP）、序列埠（COM）和本機終端機，Windows 上的本機終端機可選 PowerShell、CMD、Git Bash 與 WSL。伺服器沒有 SFTP 時，檔案面板會自動改用 SCP。"
       },
       {
         "q": "能同時在多臺伺服器上執行命令嗎？",
@@ -824,7 +833,7 @@
       },
       {
         "q": "能從其他 SSH 用戶端遷移過來嗎？",
-        "a": "能。SSHYard 可以從 SSH 設定檔匯入主機，也能讀取 Xshell、MobaXterm、PuTTY 等十種用戶端的匯出檔案，或把貼上的文字批次轉為主機；匯入前可以在表格中逐項預覽和修改，憑證只寫入本機加密儲存。你也可以直接輸入 user@host:port 快速連線。"
+        "a": "能。SSHYard 可以從 SSH 設定檔匯入主機，也能讀取 Xshell、MobaXterm、PuTTY 等十一種用戶端的匯出檔案，或把貼上的文字批次轉為主機；匯入前可以在表格中逐項預覽和修改，憑證只寫入本機加密儲存。你也可以直接輸入 user@host:port 快速連線。"
       },
       {
         "q": "SSHYard 支援哪些語言？",

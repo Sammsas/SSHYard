@@ -1,6 +1,8 @@
 package app
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +12,7 @@ import (
 	"github.com/Licoy/sshyard/internal/settings"
 	"github.com/Licoy/sshyard/internal/theme"
 	"github.com/Licoy/sshyard/locales"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -24,86 +27,108 @@ func (a *App) termPalette(tok theme.Tokens) theme.Terminal {
 
 // schemeSection chooses the terminal's color scheme among the app's own
 // colors, the built-in schemes and the imported ones, and imports more.
-func (a *App) schemeSection(c *ui.Context, m locales.Messages, tok theme.Tokens, s *settings.Settings, changed *bool) {
-	a.settingsSection(c, tok, icons.Appearance, m.ColorScheme(), func(g *settingsGroup) {
-		grid := ui.Row(c.Key("schemes")).Wrap().Gap(10).Padding(14).FillWidth()
-		if grid.FileDragOver() {
-			grid.Background(tok.Accent.Alpha(0.08))
-		}
-		for _, p := range grid.DroppedFiles() {
-			data, err := readSchemeFile(p)
-			a.addScheme(m, p, data, err)
-		}
+func (a *App) schemeSection(m locales.Messages, tok theme.Tokens, s *settings.Settings, changed *bool) {
+	a.settingsSection(tok, icons.Appearance, m.ColorScheme(), func(g *settingsGroup) {
+		grid := ui.Row().Key("schemes").Style(style.Wrap(true), style.Gap(10), style.Padding(14), style.Width(style.Fill))
+		fileDrops(grid, tok, func(files []string) {
+			for _, p := range files {
+				data, err := readSchemeFile(p)
+				a.addScheme(m, p, data, err)
+			}
+		})
 		grid.Children(func() {
 			card := func(id, name string, pal theme.Terminal) {
-				if schemeCard(c, tok, a.termFamily(), id, name, pal, s.TerminalScheme == id) {
+				schemeCard(tok, a.termFamily(), id, name, pal, func() bool { return s.TerminalScheme == id }, func() {
 					s.TerminalScheme, *changed = id, true
-				}
+				})
 			}
 			card("", m.SchemeFollowAppearance(), tok.Terminal)
-			for _, sc := range append(slices.Clone(theme.Schemes), s.TerminalSchemes...) {
+			rows(func() []theme.Scheme { return append(slices.Clone(theme.Schemes), s.TerminalSchemes...) }, func(_ int, sc theme.Scheme) {
 				card(sc.ID, sc.Name, sc.Terminal(tok.Terminal))
-			}
+			})
 		})
-		g.divider()
 		g.row(m.SchemeImport(), m.SchemeImportNote(), func() {
-			if pill(c, m.SchemeImportButton(), false, false, a.p.PickFile == nil) {
+			pill(m.SchemeImportButton(), false, false, func() bool { return a.p.PickFile == nil }, func() {
 				a.pickScheme(m)
-			}
+			})
 		})
-		for _, sc := range s.TerminalSchemes {
+		rows(func() []theme.Scheme { return s.TerminalSchemes }, func(_ int, sc theme.Scheme) {
 			g.row(sc.Name, m.SchemeImported(), func() {
-				if (IconButton{Icon: icons.Delete, Label: m.SchemeDelete(), Danger: true, Size: Small}).Clicked(c, "scheme:del:"+sc.ID) {
+				IconButton{Icon: icons.Delete, Label: m.SchemeDelete(), Danger: true, Size: Small}.Show(func() {
 					s.RemoveTerminalScheme(sc.ID)
 					*changed = true
-				}
+				})
 			})
-		}
+		})
 	})
 }
 
 // schemeCard is one scheme to choose: a little terminal in its colors and
 // its name; it reports a click.
-func schemeCard(c *ui.Context, tok theme.Tokens, font string, id, name string, pal theme.Terminal, on bool) bool {
-	b := ui.ButtonBase(c.Key("scheme:" + id)).Label(name).Tooltip(name).Checked(on).Width(148).Padding(4).
-		Radius(theme.RadiusCard).Cursor(ui.CursorPointer)
-	switch {
-	case on:
-		b.Border(2, tok.Accent)
-	case b.Hovered():
-		b.Border(2, tok.Text.Alpha(0.25))
-	default:
-		b.Border(2, ui.Transparent)
-	}
+func schemeCard(tok theme.Tokens, font string, id, name string, pal theme.Terminal, on func() bool, choose func()) {
+	on = val(on)
+	b := ui.ButtonBase().Key("scheme:"+id).Label(name).Tooltip(name).Checked(on).Style(style.Width(148), style.Padding(4), style.Radius(theme.RadiusCard), style.Cursor(style.CursorPointer))
+	bOver := hoverOf(b)
+	b.Style(style.Dynamic(val(func() style.Attr {
+		switch {
+		case on():
+
+			return style.Of(style.BorderWidth(2), style.BorderColor(tok.Accent))
+		case bOver():
+
+			return style.Of(style.BorderWidth(2), style.BorderColor(tok.Text.Alpha(0.25)))
+		default:
+
+			return style.Of(style.BorderWidth(2), style.BorderColor(style.Transparent))
+		}
+	})))
 	b.Children(func() {
-		ui.Column(c).Gap(6).FillWidth().Children(func() {
-			ui.Column(c).Gap(6).Padding(8, 10).FillWidth().Radius(theme.RadiusControl).Background(pal.Background).
-				Border(1, tok.Line).Children(func() {
-				ui.RichText(c, ui.Span{Text: "~ ", Color: pal.ANSI[4], Font: font},
-					ui.Span{Text: "$ ls", Color: pal.Foreground, Font: font},
-					ui.Span{Text: "▍", Color: pal.Cursor, Font: font}).FontSize(theme.Footnote).SingleLine()
-				ui.Row(c).Gap(4).Children(func() {
+		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+			ui.Column().Style(style.Gap(6), style.Padding(8, 10), style.Width(style.Fill), style.Radius(theme.RadiusControl), style.Background(pal.Background), style.BorderWidth(1), style.BorderColor(tok.Line)).Children(func() {
+				ui.RichText(func() {
+					ui.Text("~ ").Style(style.TextColor(pal.ANSI[4]), style.Font(font))
+					ui.Text("$ ls").Style(style.TextColor(pal.Foreground), style.Font(font))
+					ui.Text("▍").Style(style.TextColor(pal.Cursor), style.Font(font))
+				}).Style(style.FontSize(theme.Footnote), style.SingleLine(true))
+				ui.Row().Style(style.Gap(4)).Children(func() {
 					for i := 1; i <= 6; i++ {
-						ui.Box(c).Size(12, 12).Radius(theme.Capsule).Background(pal.ANSI[i])
+						ui.Box().Style(style.Width(12), style.Height(12), style.Radius(theme.Capsule), style.Background(pal.ANSI[i]))
 					}
 				})
 			})
-			ui.Text(c, name).FontSize(theme.Footnote).FontWeight(500).SingleLine().Padding(0, 4)
+			ui.Text(name).Style(style.FontSize(theme.Footnote), style.FontWeight(500), style.SingleLine(true), style.Padding(0, 4))
 		})
 	})
-	return b.Clicked()
+	b.OnClick(choose)
 }
 
-// readSchemeFile reads a color scheme file, refusing one too large to be.
+var errSchemeTooLarge = errors.New("color scheme file too large")
+
+// readSchemeFile bounds the read even if the file grows after Stat.
 func readSchemeFile(path string) ([]byte, error) {
 	st, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	if st.Size() > theme.MaxITermColors {
-		return nil, theme.ErrNotITermColors
+	if !st.Mode().IsRegular() {
+		return nil, &os.PathError{Op: "read", Path: path, Err: os.ErrInvalid}
 	}
-	return os.ReadFile(path)
+	if st.Size() > theme.MaxSchemeBytes {
+		return nil, errSchemeTooLarge
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, theme.MaxSchemeBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > theme.MaxSchemeBytes {
+		return nil, errSchemeTooLarge
+	}
+	return data, nil
 }
 
 // pickScheme imports a scheme through the system's open dialog, off the
@@ -127,14 +152,22 @@ func (a *App) pickScheme(m locales.Messages) {
 // chooses it; one of the same name is replaced.
 func (a *App) addScheme(m locales.Messages, path string, data []byte, err error) {
 	base := filepath.Base(path)
-	name := strings.TrimSuffix(base, filepath.Ext(base))
-	if err != nil && err != theme.ErrNotITermColors {
+	if err == errSchemeTooLarge {
+		a.toastError(m.ErrSchemeTooLarge(base, humanSize(theme.MaxSchemeBytes)))
+		return
+	}
+	if err != nil {
 		a.toastError(m.ErrReadFile(base, err.Error()))
 		return
 	}
-	sc, err := theme.ParseITermColors(name, data)
+	ext := filepath.Ext(base)
+	parse, invalid := theme.ParseITermColors, m.ErrSchemeImport
+	if strings.EqualFold(ext, ".scs") {
+		parse, invalid = theme.ParseXshellColors, m.ErrXshellSchemeImport
+	}
+	sc, err := parse(strings.TrimSuffix(base, ext), data)
 	if err != nil {
-		a.toastError(m.ErrSchemeImport(base))
+		a.toastError(invalid(base))
 		return
 	}
 	s := a.settings

@@ -13,22 +13,32 @@ SSHYard 是一款原生桌面 SSH / SFTP 客户端，支持 macOS、Windows 和 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/terminal-ai-assistant.webp" alt="终端与 AI 助手" width="100%"><br>
-      终端与 AI 助手
+      <img src="docs/screenshots/zh/system-monitor.webp" alt="SSHYard：左侧是终端，右侧是系统监控窗格" width="100%"><br>
+      系统监控
     </td>
     <td width="50%" align="center">
-      <img src="docs/sftp-file-manager.webp" alt="SFTP 文件管理" width="100%"><br>
-      SFTP 文件管理
+      <img src="docs/screenshots/zh/general-settings.webp" alt="SSHYard 浅色模式下的通用设置，语言菜单已展开" width="100%"><br>
+      设置
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/system-monitor.webp" alt="系统监控" width="100%"><br>
-      系统监控
+      <img src="docs/screenshots/zh/acp-agents.webp" alt="SSHYard AI 助手设置中的“配置 ACP 智能体”对话框，列出 Claude Code、Codex 和 Grok" width="100%"><br>
+      ACP 智能体
     </td>
     <td width="50%" align="center">
-      <img src="docs/ai-assistant-settings.webp" alt="AI 助手设置" width="100%"><br>
-      AI 助手设置
+      <img src="docs/screenshots/zh/mcp-skill.webp" alt="SSHYard 的 MCP / Skill 设置，包含开放 API、允许的主机、MCP 端点和 Skill" width="100%"><br>
+      MCP / Skill
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/zh/split-workspace.webp" alt="SSHYard 标签页分为两个 SSH 终端、SFTP 文件列表和本地终端" width="100%"><br>
+      分屏
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/zh/terminal-ai-assistant.webp" alt="SSHYard：左侧是终端（其中一个运行 top），右侧 AI 助手正在汇报主机资源使用情况" width="100%"><br>
+      终端与 AI
     </td>
   </tr>
 </table>
@@ -38,16 +48,21 @@ SSHYard 是一款原生桌面 SSH / SFTP 客户端，支持 macOS、Windows 和 
 - **终端**
   - 多标签、分屏与终端搜索，标签可拖动排序和重命名
   - 真彩色、宽字符、输入法，以及 tmux、vim、htop 鼠标操作
-  - 十套内置配色方案并可导入 `.itermcolors`，支持关键字高亮、行号与时间戳，可调光标、行高和字宽
+  - 十套内置配色方案并可导入 iTerm2（`.itermcolors`）和 Xshell（`.scs`）配色，支持关键字高亮、行号与时间戳，可调光标、行高和字宽
   - 多种输出编码，可按主机设置；⌘ / Ctrl + 点击打开终端中的网址，⌥ / Alt + 拖动进行矩形块选择
-  - 输入时根据主机的 Shell 历史提示命令，按 → 或 End 采纳，并可列出文件夹中的文件来补全路径
-  - 除 SSH 外还支持 Telnet、串口和本地终端（Windows 可选 PowerShell、CMD、Git Bash 与 WSL）
+  - 输入时根据主机的 Shell 历史提示命令，默认按 → 或 End 采纳，可自定义快捷键，也可列出文件夹中的文件来补全路径
+  - 除 SSH 外还支持 Telnet、RDP 远程桌面、ADB（Android 设备）、串口和本地终端（Windows 可选 PowerShell、CMD、Git Bash 与 WSL）
+  - Windows 远程桌面（RDP）支持标签页、分屏和全屏，分辨率随窗格调整，可共享文本、确认后向远端粘贴本地文件，支持 TLS 与网络级身份验证，可经代理或 SSH 跳板机连接
+  - 在 Windows 上也可改用系统自带的“远程桌面连接”打开 RDP 主机，自动带上保存的密码，同样可经代理或跳板机连接
+  - 通过 `sshyard --path <文件夹>`，或在 Finder 中对文件夹选择“打开方式 → SSHYard”，在指定文件夹打开本地终端；应用已打开时再次执行会复用现有窗口
   - 同一主机的多个面板共享连接，断线自动重连，网络切换或从睡眠唤醒后立即重连并回到原来的文件夹
+  - 可选的防空闲断开：SSH 或 Telnet 终端在设定时间内没有输入时，在空闲提示符处自动发送回车（或自定义按键），避免 shell 的 `TMOUT` 或堡垒机空闲超时关闭会话；可全局设置，也可按主机设置
 
 - **工作区**
-  - 系统监控、进程占用、主机详情、Docker、tmux、快捷指令、历史指令、广播指令和会话日志都是可拖拽窗格，可停靠到任意窗格旁或其他标签页
+  - 系统监控、进程占用、主机详情、Docker、tmux、系统服务、快捷指令、历史指令、广播指令和会话日志都是可拖拽窗格，可停靠到任意窗格旁或其他标签页
   - tmux 会话管理，断线重连后回到原会话
   - 查看 Docker 容器与镜像的详情和资源占用，并直接启停容器
+  - 查看 systemd 服务的状态和日志，并启停、重启或设置开机自启
   - 广播指令与同步输入，会话日志可按文本或原始格式记录
   - 命令面板与可自定义的快捷键，可记忆窗口与分屏布局
 
@@ -60,7 +75,7 @@ SSHYard 是一款原生桌面 SSH / SFTP 客户端，支持 macOS、Windows 和 
   - 传输队列支持暂停、续传和重试，传输期间保持电脑唤醒
 
 - **AI 助手**
-  - 每台主机独立的助手面板，支持执行命令、编辑文件，SSH、Telnet、串口和本地终端均可使用，对话按主机保存
+  - 每台主机独立的助手面板，支持执行命令、编辑文件，SSH、Telnet、ADB、串口和本地终端均可使用，对话按主机保存
   - 接入 AI 服务商，或使用自动检测到的本机 ACP 智能体（Claude Code、Codex、Grok、Gemini CLI 等），可同时添加多个，并选择各自支持的模型与思考等级；操作始终在远程主机上进行
   - 支持粘贴图片和文件作为附件
   - 询问、自动审核、完全允许三种权限模式，可配置审核模型、单轮工具调用上限和请求超时
@@ -71,7 +86,7 @@ SSHYard 是一款原生桌面 SSH / SFTP 客户端，支持 macOS、Windows 和 
   - 支持为 Claude Code、Codex 一键配置 Skill，接入功能默认关闭
 
 - **主机与凭据**
-  - 从 SSH 配置导入，从 Xshell、MobaXterm、PuTTY 等十种客户端迁移，或粘贴文本批量导入；也可通过 `user@host:port` 快速连接
+  - 从 SSH 配置导入，从 Xshell、MobaXterm、PuTTY 等十二种客户端迁移，或粘贴文本批量导入；也可通过 `user@host:port` 快速连接
   - 支持密码、OpenSSH / PEM / PuTTY 密钥、OpenSSH 证书、SSH Agent 和无密码登录
   - 分组不限层级，可拖动整理，支持多选与测速
   - 记录服务商、续费周期和备注，续费前发送提醒
@@ -79,11 +94,12 @@ SSHYard 是一款原生桌面 SSH / SFTP 客户端，支持 macOS、Windows 和 
 
 - **备份与恢复**
   - 密码加密备份主机、凭据、快捷指令和设置，支持跨设备恢复
-  - 保存到本地、WebDAV、S3 兼容存储或 GitHub 私密 Gist
+  - 保存到本地、WebDAV、S3 兼容存储、GitHub 私密 Gist，或 iCloud 云盘、OneDrive、Dropbox 等同步文件夹
   - 支持手动与定时备份，可设置保留份数
 
 - **网络连接**
   - 多级跳板机与 HTTP / SOCKS5 代理，AI 服务商和更新检查也可使用代理
+  - 保存 OTP 密钥，SSH 登录时自动填写动态验证码，跳板机、自动转发和 MCP 连接同样适用
   - 本地、远程和动态端口转发
 
 - **日常体验**
@@ -96,9 +112,9 @@ SSHYard 是一款原生桌面 SSH / SFTP 客户端，支持 macOS、Windows 和 
 
 请以普通桌面用户运行 SSHYard，无需 root 或 `sudo`，保存和解锁凭据需要 libsecret 0.19 或更新版本（`libsecret-1.so.0`）、当前用户会话的 D-Bus，以及可用且已解锁的 [Secret Service](https://specifications.freedesktop.org/secret-service/latest/) 服务，例如桌面环境已配置的 GNOME Keyring 或其他兼容服务，仅安装 libsecret 不会提供运行中的 Secret Service；系统服务保存 SSHYard 的主密钥，凭据仍在本机 `secrets.enc` 中加密保存
 
-- **Debian / Ubuntu：** `.deb` 在 GTK 之外声明 `libsecret-1-0 (>= 0.19)`，请使用能够处理依赖的包管理器安装，例如 `sudo apt install ./sshyard_<version>_amd64.deb`，文件名以实际下载为准
-- **Arch Linux：** 生成的 `PKGBUILD` 声明 `libsecret` 和 `gtk3`，MyGo 的 Debian 到 Arch 映射会移除版本约束，请确保 libsecret 版本至少为 0.19
-- **压缩包 / `install.sh`：** 按用户安装到 `~/.local`，不会自动安装 libsecret、GTK 或 Secret Service 服务，请先备齐依赖，不要以 root 运行脚本
+- **Debian / Ubuntu：** `.deb` 声明 GTK 4.14 及以上（`libgtk-4-1 (>= 4.14)`，即 Ubuntu 24.04、Debian 13 及以上）和 `libsecret-1-0 (>= 0.19)`，请使用能够处理依赖的包管理器安装，例如 `sudo apt install ./sshyard_<version>_amd64.deb`，文件名以实际下载为准
+- **Arch Linux：** 生成的 `PKGBUILD` 声明 `libsecret` 和 `gtk4`，MyGo 的 Debian 到 Arch 映射会移除版本约束，请确保 libsecret 版本至少为 0.19、GTK 版本至少为 4.14
+- **压缩包 / `install.sh`：** 按用户安装到 `~/.local`，不会自动安装 libsecret、GTK 4.14 或 Secret Service 服务，请先备齐依赖，不要以 root 运行脚本
 
 系统缺少软件包，或租户策略禁用会话 D-Bus / Secret Service 时，可能需要管理员处理，需要解锁集合时请使用桌面环境现有的密钥环管理器；SSHYard 使用原生界面，无需 WebKitGTK
 

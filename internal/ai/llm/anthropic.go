@@ -145,7 +145,11 @@ type antEvent struct {
 	Type         string    `json:"type"`
 	Index        int       `json:"index"`
 	ContentBlock *antBlock `json:"content_block"`
-	Delta        *struct {
+	Message      *struct {
+		Usage *wireUsage `json:"usage"`
+	} `json:"message"`
+	Usage *wireUsage `json:"usage"`
+	Delta *struct {
 		Type        string `json:"type"`
 		Text        string `json:"text"`
 		Thinking    string `json:"thinking"`
@@ -166,7 +170,7 @@ type antAcc struct {
 	input strings.Builder
 }
 
-func (c *Client) readAnthropic(br *bufioReader, emit func(Event)) (Message, error) {
+func (c *Client) readAnthropic(br *bufioReader, emit func(Event), opts streamOpts) (Message, error) {
 	if br.JSON {
 		b, err := br.all()
 		if err != nil {
@@ -175,6 +179,7 @@ func (c *Client) readAnthropic(br *bufioReader, emit func(Event)) (Message, erro
 		var parsed struct {
 			Content    []antBlock `json:"content"`
 			StopReason string     `json:"stop_reason"`
+			Usage      *wireUsage `json:"usage"`
 			Error      *struct {
 				Message string `json:"message"`
 			} `json:"error"`
@@ -185,7 +190,8 @@ func (c *Client) readAnthropic(br *bufioReader, emit func(Event)) (Message, erro
 		if parsed.Error != nil && parsed.Error.Message != "" {
 			return Message{}, c.streamError(parsed.Error.Message)
 		}
-		msg, err := antMessage(parsed.Content, parsed.StopReason)
+		msg, err := c.antMessage(parsed.Content, parsed.StopReason, ProtocolDiag{JSONBody: true}, opts)
+		opts.usage.merge(parsed.Usage)
 		if err == nil && emit != nil && msg.Content != "" {
 			emit(Event{Content: msg.Content})
 		}
@@ -195,14 +201,19 @@ func (c *Client) readAnthropic(br *bufioReader, emit func(Event)) (Message, erro
 		blocks  = map[int]*antAcc{}
 		stop    string
 		stopped bool
+		chunks  int
 	)
 	err := consumeSSE(br.Reader, func(data string) error {
+		chunks++
 		var ev antEvent
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			return fmt.Errorf("llm: stream: %w", err)
 		}
 		if stopped {
-			return fmt.Errorf("%w: data after completion", ErrProtocol)
+			if ev.Type == "ping" {
+				return nil
+			}
+			return protocolErr(ProtoDataAfterCompletion, "data after completion", ProtocolDiag{Chunks: chunks, Finish: stop, EventType: ev.Type, TopKeys: topJSONKeys(data)})
 		}
 		switch ev.Type {
 		case "error":
@@ -213,7 +224,7 @@ func (c *Client) readAnthropic(br *bufioReader, emit func(Event)) (Message, erro
 			return c.streamError(msg)
 		case "content_block_start":
 			if ev.ContentBlock == nil || ev.Index < 0 || blocks[ev.Index] != nil {
-				return fmt.Errorf("%w: bad content block", ErrProtocol)
+				return protocolErr(ProtoBadContentBlock, "bad content block", ProtocolDiag{Chunks: chunks, EventType: ev.Type, TopKeys: topJSONKeys(data)})
 			}
 			acc := &antAcc{block: *ev.ContentBlock}
 			acc.text.WriteString(acc.block.Text + acc.block.Thinking)
@@ -230,7 +241,7 @@ func (c *Client) readAnthropic(br *bufioReader, emit func(Event)) (Message, erro
 		case "content_block_delta":
 			acc := blocks[ev.Index]
 			if acc == nil || ev.Delta == nil {
-				return fmt.Errorf("%w: delta without block", ErrProtocol)
+				return protocolErr(ProtoDeltaWithoutBlock, "delta without block", ProtocolDiag{Chunks: chunks, EventType: ev.Type, TopKeys: topJSONKeys(data)})
 			}
 			switch ev.Delta.Type {
 			case "text_delta":
@@ -248,10 +259,15 @@ func (c *Client) readAnthropic(br *bufioReader, emit func(Event)) (Message, erro
 			case "input_json_delta":
 				acc.input.WriteString(ev.Delta.PartialJSON)
 			}
+		case "message_start":
+			if ev.Message != nil {
+				opts.usage.merge(ev.Message.Usage)
+			}
 		case "message_delta":
 			if ev.Delta != nil && ev.Delta.StopReason != "" {
 				stop = ev.Delta.StopReason
 			}
+			opts.usage.merge(ev.Usage)
 		case "message_stop":
 			stopped = true
 		}
@@ -284,11 +300,11 @@ func (c *Client) readAnthropic(br *bufioReader, emit func(Event)) (Message, erro
 		}
 		content = append(content, b)
 	}
-	return antMessage(content, stop)
+	return c.antMessage(content, stop, ProtocolDiag{Chunks: chunks}, opts)
 }
 
 // antMessage builds the assistant message from its content blocks.
-func antMessage(content []antBlock, stop string) (Message, error) {
+func (c *Client) antMessage(content []antBlock, stop string, diag ProtocolDiag, opts streamOpts) (Message, error) {
 	var (
 		msg   Message
 		think []any
@@ -317,7 +333,7 @@ func antMessage(content []antBlock, stop string) (Message, error) {
 	case "max_tokens":
 		msg.Finish = "length"
 	}
-	if err := validateMessage(msg); err != nil {
+	if err := validateMessage(c, &msg, diag, opts); err != nil {
 		return Message{}, err
 	}
 	if len(think) > 0 {

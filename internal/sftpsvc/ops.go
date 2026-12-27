@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Licoy/sshyard/internal/uploadfilter"
 	"github.com/pkg/sftp"
 )
 
@@ -30,17 +31,22 @@ type Item struct {
 	IsDir bool
 	// Exists says a file is already at Dst (folders merge).
 	Exists bool
+	// Source and Target are the snapshots taken while planning a file.
+	Source, Target Stamp
 }
 
 // PlanUpload lists what uploading the local paths into remoteDir copies:
 // folders recursively, folders before what is in them. A folder may end
 // in a separator (Finder drops folders as "file:///…/name/"): it is
 // still the folder itself that goes into remoteDir.
-func (c *Client) PlanUpload(ctx context.Context, srcs []string, remoteDir string) ([]Item, error) {
+// Skipped paths use the same relative names as Item.Rel.
+func (c *Client) PlanUpload(ctx context.Context, srcs []string, remoteDir string, opts uploadfilter.Options) ([]Item, []string, error) {
 	var out []Item
+	var skipped []string
 	for _, src := range srcs {
 		src = filepath.Clean(src)
-		base := filepath.Dir(src)
+		rootRel, _ := filepath.Rel(filepath.Dir(src), src)
+		filter := uploadfilter.New(src, opts)
 		err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -48,8 +54,25 @@ func (c *Client) PlanUpload(ctx context.Context, srcs []string, remoteDir string
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			rel, _ := filepath.Rel(base, p)
-			rel = filepath.ToSlash(rel)
+			sub, err := filepath.Rel(src, p)
+			if err != nil {
+				return err
+			}
+			sub = filepath.ToSlash(sub)
+			rel := path.Join(filepath.ToSlash(rootRel), sub)
+			if sub != "." {
+				skip, err := filter.Skip(sub, d.IsDir())
+				if err != nil {
+					return err
+				}
+				if skip {
+					skipped = append(skipped, rel)
+					if d.IsDir() {
+						return fs.SkipDir
+					}
+					return nil
+				}
+			}
 			it := Item{Src: p, Dst: path.Join(remoteDir, rel), Rel: rel, IsDir: d.IsDir()}
 			if d.Type()&fs.ModeSymlink != 0 {
 				fi, err := os.Stat(p)
@@ -65,21 +88,21 @@ func (c *Client) PlanUpload(ctx context.Context, srcs []string, remoteDir string
 				if err != nil {
 					return err
 				}
-				it.Size = fi.Size()
-				_, err = withCtx(ctx, func() (os.FileInfo, error) { return c.c.Lstat(it.Dst) })
-				if cerr := ctx.Err(); cerr != nil {
-					return cerr
+				it.Size, it.Source = fi.Size(), stamp(fi)
+				it.Source.kind |= d.Type() & fs.ModeSymlink
+				if it.Target, err = c.targetStamp(ctx, it.Dst); err != nil {
+					return err
 				}
-				it.Exists = err == nil
+				it.Exists = it.Target.Exists
 			}
 			out = append(out, it)
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return out, nil
+	return out, skipped, nil
 }
 
 // Limits on what a download plan walks, so that a server answering with
@@ -138,12 +161,9 @@ const (
 // folder it broke in on), is each folder read whole first.
 func (c *Client) PlanDownload(ctx context.Context, srcs []string, localDir string) ([]Item, []Skip, error) {
 	return c.planRemote(ctx, srcs, planTarget{
-		name: SafeName,
-		dst:  func(rel string) (string, error) { return LocalPath(localDir, rel) },
-		exists: func(p string) (bool, error) {
-			_, err := os.Lstat(p)
-			return err == nil, nil
-		},
+		name:   SafeName,
+		dst:    func(rel string) (string, error) { return LocalPath(localDir, rel) },
+		target: func(p string) (Stamp, error) { return targetStamp(os.Lstat(p)) },
 	})
 }
 
@@ -155,25 +175,19 @@ func (c *Client) PlanDownload(ctx context.Context, srcs []string, localDir strin
 // to may be c itself (another folder of the same server).
 func (c *Client) PlanRelay(ctx context.Context, srcs []string, to *Client, remoteDir string) ([]Item, []Skip, error) {
 	return c.planRemote(ctx, srcs, planTarget{
-		name: RemoteName,
-		dst:  func(rel string) (string, error) { return RemotePath(remoteDir, rel) },
-		exists: func(p string) (bool, error) {
-			_, err := withCtx(ctx, func() (os.FileInfo, error) { return to.c.Lstat(p) })
-			if cerr := ctx.Err(); cerr != nil {
-				return false, cerr
-			}
-			return err == nil, nil
-		},
+		name:   RemoteName,
+		dst:    func(rel string) (string, error) { return RemotePath(remoteDir, rel) },
+		target: func(p string) (Stamp, error) { return to.targetStamp(ctx, p) },
 	})
 }
 
 // planTarget is where a plan of a server's paths copies them to: name
 // checks each name the server sent, dst makes a path below the folder
-// chosen, and exists says something is already at one.
+// chosen, and target checks what is already at that path.
 type planTarget struct {
 	name   func(string) error
 	dst    func(rel string) (string, error)
-	exists func(p string) (bool, error)
+	target func(p string) (Stamp, error)
 }
 
 // planRemote is PlanDownload and PlanRelay, to the target to.
@@ -216,7 +230,8 @@ func (c *Client) planRemote(ctx context.Context, srcs []string, to planTarget) (
 		if err != nil {
 			return fmt.Errorf("sftp: %w", err)
 		}
-		if fi.Mode()&fs.ModeSymlink != 0 {
+		link := fi.Mode() & fs.ModeSymlink
+		if link != 0 {
 			t, err := withCtx(ctx, func() (os.FileInfo, error) { return c.c.Stat(p) })
 			switch {
 			case ctx.Err() != nil:
@@ -232,10 +247,12 @@ func (c *Client) planRemote(ctx context.Context, srcs []string, to planTarget) (
 		}
 		it := Item{Src: p, Dst: dst, Rel: rel, IsDir: fi.IsDir()}
 		if !it.IsDir {
-			it.Size = fi.Size()
-			if it.Exists, err = to.exists(dst); err != nil {
+			it.Size, it.Source = fi.Size(), stamp(fi)
+			it.Source.kind |= link
+			if it.Target, err = to.target(dst); err != nil {
 				return err
 			}
+			it.Exists = it.Target.Exists
 			out = append(out, it)
 			return nil
 		}
@@ -642,12 +659,22 @@ func (c *Client) WriteFileNoLinks(p string, data []byte, was Version) (Version, 
 	return c.writeFile(p, data, was, true)
 }
 
+// WriteFileContext replaces the file on a dedicated, cancellable session.
+// Cancellation cannot undo a rename already completed.
+func (c *Client) WriteFileContext(ctx context.Context, p string, data []byte, was Version) (Version, error) {
+	return c.writeOnSession(ctx, p, data, was, false)
+}
+
 // WriteFileNoLinksContext keeps validation and atomic replacement on a dedicated
 // cancellable session. Cancellation cannot undo a rename already completed.
 func (c *Client) WriteFileNoLinksContext(ctx context.Context, p string, data []byte, was Version) (Version, error) {
+	return c.writeOnSession(ctx, p, data, was, true)
+}
+
+func (c *Client) writeOnSession(ctx context.Context, p string, data []byte, was Version, noLinks bool) (Version, error) {
 	var ver Version
 	err := c.withOperation(ctx, false, func(sub *Client) (err error) {
-		ver, err = sub.writeFileContext(ctx, p, data, was, true)
+		ver, err = sub.writeFileContext(ctx, p, data, was, noLinks)
 		return err
 	})
 	if err != nil {
@@ -666,14 +693,17 @@ func (c *Client) writeFileContext(ctx context.Context, p string, data []byte, wa
 			return Version{}, err
 		}
 	}
-	// An old file a cut save left aside comes back first.
-	c.cleanBeforeSave(p)
+	// An old file a cut save left aside comes back first. It is dated
+	// when it was put aside, not as it was read: with a Sum, its content
+	// tells whether it is still that version.
+	putBack := c.cleanBeforeSave(p)
 	if !was.ModTime.IsZero() {
 		now, err := c.Version(p)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return Version{}, err
 		}
-		if err != nil || now.Size != was.Size || !now.ModTime.Equal(was.ModTime) {
+		sameTime := now.ModTime.Equal(was.ModTime) || putBack && was.Sum != ([sha256.Size]byte{})
+		if err != nil || now.Size != was.Size || !sameTime {
 			return Version{}, ErrChanged
 		}
 		if was.Sum != ([sha256.Size]byte{}) {
@@ -686,9 +716,12 @@ func (c *Client) writeFileContext(ctx context.Context, p string, data []byte, wa
 					return Version{}, err
 				}
 			}
-			_, cur, err := c.readBounded(p, limit)
+			data, cur, err := c.readBounded(p, limit)
 			if err != nil {
 				return Version{}, err
+			}
+			if cur.Sum == ([sha256.Size]byte{}) {
+				cur.Sum = sha256.Sum256(data)
 			}
 			if cur.Sum != was.Sum {
 				return Version{}, ErrChanged
@@ -961,6 +994,14 @@ func (c *Client) writeInPlace(p string, data []byte) error {
 		err = cerr
 	}
 	return err
+}
+
+// LooksText says whether data looks like text in any encoding (GBK,
+// Latin-1 and the like included): no NULs in its first 8 KB. It decides
+// whether another app opens a file without asking; the built-in editor
+// needs IsText.
+func LooksText(data []byte) bool {
+	return bytes.IndexByte(data[:min(len(data), 8<<10)], 0) < 0
 }
 
 // IsText says whether data looks like text to edit: UTF-8 without NULs

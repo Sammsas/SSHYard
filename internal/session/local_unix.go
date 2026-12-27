@@ -3,11 +3,13 @@
 package session
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/creack/pty"
@@ -32,13 +34,11 @@ func localShells() []Shell {
 	return []Shell{{ID: sh, Name: filepath.Base(sh), Path: sh, Args: []string{"-l"}}}
 }
 
-// startLocal starts sh in the user's home, as a terminal app does.
-func startLocal(sh Shell, cols, rows int, term string) (localPTY, error) {
+// startLocal starts sh in dir, or the user's home, as a terminal app does.
+func startLocal(sh Shell, dir string, cols, rows int, term string) (localPTY, error) {
 	cmd := exec.Command(sh.Path, sh.Args...)
 	cmd.Env = localEnv(sh, term)
-	if home, err := os.UserHomeDir(); err == nil {
-		cmd.Dir = home
-	}
+	cmd.Dir = localDir(dir)
 	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
 	if err != nil {
 		return nil, err
@@ -87,6 +87,20 @@ func (p *unixPTY) Resize(cols, rows int) error {
 func (p *unixPTY) Wait() error {
 	<-p.done
 	return p.err
+}
+
+// waitCode is the code of the shell's process that Wait's error reports:
+// its exit code, or 128 plus the number of the signal that ended it, as a
+// shell reports one.
+func waitCode(err error) (int, bool) {
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		return 0, false
+	}
+	if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal()), true
+	}
+	return ee.ExitCode(), true
 }
 
 // Close hangs the terminal up, which ends the shell; one that is still

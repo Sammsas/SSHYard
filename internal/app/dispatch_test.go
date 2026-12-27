@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/Licoy/sshyard/internal/keychain"
-	"github.com/egoist/mygo/ui"
 )
 
 // The test goroutine is the UI thread; no View frames are rendered.
@@ -27,7 +26,7 @@ func (p *dispatchPump) next(t *testing.T) {
 
 func TestPostDispatchesWithoutFrames(t *testing.T) {
 	p := newDispatchPump()
-	a := &App{p: Platform{Post: p.post}}
+	a := &App{winState: testWin(), p: Platform{Post: p.post}}
 	var got []int
 	a.post(func() {
 		got = append(got, 1)
@@ -123,8 +122,8 @@ func TestPostClipboardClockBetweenFrames(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(a.Close)
-	tt := ui.NewTester(a.View, 1200, 760)
-	tt.Frame()
+	tt := newTester(t, a.View, 1200, 760)
+	frame(tt)
 	before := time.Now()
 	var now time.Time
 	a.post(func() { now = a.clip.clock() })

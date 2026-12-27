@@ -61,12 +61,21 @@ func (a *App) showPane(c *conn) {
 	a.page = pageWorkspace
 }
 
-// reuse is what opening a pane of ex's kind on hostID gives when ex is
-// in that tab already: ex, focused, on the same host; else a new pane on
-// hostID in ex's place, or errPaneBusy, with ex focused, when ex is busy.
+type paneTarget struct {
+	hostID string
+	docker *dockerTarget
+}
+
 func (a *App) reuse(ex *conn, hostID string, link int) (int, error) {
-	if ex.host.ID == hostID {
-		if ex.ai != nil && link != 0 {
+	return a.reuseTarget(ex, paneTarget{hostID: hostID}, link)
+}
+
+// reuseTarget focuses an existing pane on the requested target or replaces it
+// in place. A busy pane keeps its target and takes focus.
+func (a *App) reuseTarget(ex *conn, target paneTarget, link int) (int, error) {
+	if ex.host.ID == target.hostID && sameContainer(ex.dockerTarget, target.docker) {
+		if ex.ai != nil && link != 0 && ex.ai.link != link {
+			a.revokeAISteer(ex)
 			ex.ai.link = link
 		}
 		a.showPane(ex)
@@ -82,6 +91,11 @@ func (a *App) reuse(ex *conn, hostID string, link int) (int, error) {
 		})
 		return ex.id, errPaneBusy
 	}
+	if ex.fs != nil && len(ex.fs.extUnsynced()) > 0 {
+		a.showPane(ex)
+		a.toastIn(ex, func(m locales.Messages) ui.Toast { return ui.Toast{Title: m.ExternalPaneBusy(), Type: "error"} })
+		return ex.id, errPaneBusy
+	}
 	if ex.kind == layout.AI {
 		a.StopAI(ex.id)
 		if err := a.saveChat(ex); err != nil {
@@ -89,10 +103,11 @@ func (a *App) reuse(ex *conn, hostID string, link int) (int, error) {
 			return ex.id, err
 		}
 	}
-	c, err := a.makeConn(hostID, ex.kind, link)
+	c, err := a.makeConn(target.hostID, ex.kind, link)
 	if err != nil {
 		return 0, err
 	}
+	c.dockerTarget = target.docker
 	a.ws.Replace(ex.id, c.item())
 	a.finishCloseSession(ex)
 	a.shown(c)

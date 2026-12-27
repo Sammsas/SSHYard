@@ -1,7 +1,7 @@
 {
   "name": "SSHYard",
   "identifier": "com.sshyard.desktop",
-  "version": "1.6.1",
+  "version": "1.19.0",
   "icon": "resources/icon.png",
   "out": "build",
   "i18n": { "dir": "locales", "source": "en" },
@@ -15,6 +15,16 @@
     "webview": false
   },
   "macos": {
-    "icon": "icon/Assets.car"
+    "icon": "icon/Assets.car",
+    "infoPlist": {
+      "CFBundleDocumentTypes": [
+        {
+          "CFBundleTypeName": "Folder",
+          "CFBundleTypeRole": "Viewer",
+          "LSHandlerRank": "Alternate",
+          "LSItemContentTypes": ["public.folder"]
+        }
+      ]
+    }
   }
 }

@@ -61,9 +61,10 @@ type Options struct {
 	// Shells.
 	Shell Shell
 	// Open, when set, opens the terminal's stream instead of an SSH
-	// shell: a Telnet connection or a serial port. The session has no
-	// Client; it ends, Exited, when the other end closes the stream, and
-	// is reconnected when the stream is lost.
+	// shell: a Telnet connection, a serial port or an Android device's
+	// shell (ADB). The session has no Client; it ends, Exited, when the
+	// other end closes the stream, and is reconnected when the stream is
+	// lost.
 	Open func(ctx context.Context, cols, rows int, term string) (Stream, error)
 	// Login answers an opened stream's login and password prompts with
 	// the Config's User and Credentials, read before it is opened.
@@ -76,9 +77,10 @@ type Options struct {
 	// BackspaceBS makes Backspace send BS (^H) rather than DEL
 	// (vt.Modes.BackspaceBS).
 	BackspaceBS bool
-	// Dir is the folder an SSH shell goes to each time it starts: a cd
-	// typed once the shell has gone quiet (enterShell). "~" or "~/…" is
-	// under the home folder.
+	// Dir is the folder a shell starts in: for an SSH shell, a cd typed
+	// once the shell has gone quiet (enterShell), with "~" or "~/…" under
+	// the home folder; for a local shell, its working folder, empty for
+	// the user's home folder.
 	Dir string
 	// Start, when set, is asked each time an SSH shell starts for a
 	// command to type after the cd to Dir, as an attach to a tmux
@@ -99,6 +101,26 @@ type Status struct {
 	// Hop is the host being dialed while connecting through jump
 	// hosts: a jump host's name, or the host's own at the last hop.
 	Hop string
+	// PreConnect is set while the host's pre-connect command runs.
+	PreConnect bool
+	// ExitCode is the code an SSH or local shell exited with, once
+	// Exited, when HasExitCode: 128 plus the signal's number for one a
+	// signal ended. A Telnet, serial or ADB stream has none.
+	ExitCode    int
+	HasExitCode bool
+}
+
+// LostAfterReconnect distinguishes a connection lost again on the last
+// retry from a failed dial or a session with automatic retries off.
+func (st Status) LostAfterReconnect() bool {
+	return st.State == Disconnected && st.Attempt > 0 && st.Connects > 1 &&
+		(errors.Is(st.Err, errConnectionLost) || errors.Is(st.Err, ErrKeepAliveTimeout))
+}
+
+// exitStatus is the code a shell exited with, when it is known.
+type exitStatus struct {
+	code int
+	ok   bool
 }
 
 // Session is a shell on a host. Its terminal stays the same across
@@ -111,6 +133,10 @@ type Session struct {
 	// OnChange, when set, is called from any goroutine whenever the
 	// terminal or the status changes: the app invalidates its window.
 	OnChange func()
+	// OnExit, when set, is called from the session's goroutine each time
+	// its shell exits, with the status that says so (State Exited). Set
+	// it before Start.
+	OnExit func(Status)
 
 	mu      sync.Mutex
 	status  Status
@@ -145,6 +171,18 @@ type Session struct {
 	tagged bool
 	// enters counts the input holding an Enter (Enters).
 	enters atomic.Uint64
+	// userEnters counts user-initiated input holding \r or \n (UserEnters).
+	userEnters atomic.Uint64
+	// inAt is when user-initiated input last went to the shell, in Unix
+	// nanoseconds, 0 before any (LastInput).
+	inAt atomic.Int64
+	// idle is the anti-idle input (SetIdleSend), idleSent when it last
+	// went and idleCount how many times, under mu; idleNote wakes the
+	// loop sending it when it changes.
+	idle      IdleSend
+	idleSent  time.Time
+	idleCount uint64
+	idleNote  chan struct{}
 	// cwdMu runs one ProbeCwd at a time, on cwdSh, the probe shell kept
 	// open on the connection; noCwdSh is a connection one could not
 	// start on. Both are under mu.
@@ -184,12 +222,12 @@ func New(cfg Config, opts Options, cols, rows int) *Session {
 		opts.Backoff = time.Second
 	}
 	if opts.MaxBackoff == 0 {
-		opts.MaxBackoff = 30 * time.Second
+		opts.MaxBackoff = defaultMaxBackoff
 	}
 	if !TermOK(opts.Term) {
 		opts.Term = DefaultTerm
 	}
-	s := &Session{cfg: cfg, opts: opts, cols: max(cols, 1), rows: max(rows, 1), wake: make(chan struct{}, 1), done: make(chan struct{}), probeNote: make(chan struct{}, 1), tag: newTag()}
+	s := &Session{cfg: cfg, opts: opts, cols: max(cols, 1), rows: max(rows, 1), wake: make(chan struct{}, 1), done: make(chan struct{}), probeNote: make(chan struct{}, 1), idleNote: make(chan struct{}, 1), tag: newTag()}
 	s.Term = vt.New(s.cols, s.rows)
 	s.Term.SetLinuxKeys(linuxTerm(opts.Term))
 	s.Term.SetBackspaceBS(opts.BackspaceBS)
@@ -201,7 +239,14 @@ func New(cfg Config, opts Options, cols, rows int) *Session {
 }
 
 // Config returns the session's configuration.
-func (s *Session) Config() Config { return s.cfg }
+func (s *Session) Config() Config {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg
+}
+
+// Dir is the folder a shell starts in, "" for the user's home folder.
+func (s *Session) Dir() string { return s.opts.Dir }
 
 // Status returns the session's status.
 func (s *Session) Status() Status {
@@ -254,6 +299,16 @@ func (s *Session) Latency() (time.Duration, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.latency, s.latencyOK
+}
+
+// LastOutput is when the shell last wrote output, or the zero Time before
+// its first output.
+func (s *Session) LastOutput() time.Time {
+	ns := s.outAt.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 func (s *Session) changed() {
@@ -391,10 +446,32 @@ func (s *Session) Resize(cols, rows int) {
 	s.changed()
 }
 
+// ClearScreen tells a local console that the terminal cleared its screen,
+// where the stream has one. Other streams have no screen of their own.
+func (s *Session) ClearScreen() {
+	s.mu.Lock()
+	stream := s.stream
+	s.mu.Unlock()
+	if c, ok := stream.(ScreenClearer); ok {
+		_ = c.ClearScreen()
+	}
+}
+
 func (s *Session) isClosed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.closed
+}
+
+const defaultMaxBackoff = 30 * time.Second
+
+// retryDelay caps before shifting so even a long-lived forward cannot
+// wrap back to a short delay.
+func (o Options) retryDelay(attempt int) time.Duration {
+	if o.Backoff <= 0 || o.Backoff > o.MaxBackoff>>(attempt-1) {
+		return o.MaxBackoff
+	}
+	return o.Backoff << (attempt - 1)
 }
 
 // run connects, runs the shell and reconnects until the session ends.
@@ -409,21 +486,30 @@ func (s *Session) run(ctx context.Context) {
 		if attempt > 0 {
 			state = Reconnecting
 		}
-		s.setStatus(func(st *Status) { st.State, st.Attempt = state, attempt })
+		s.setStatus(func(st *Status) { st.State, st.Attempt, st.ExitCode, st.HasExitCode = state, attempt, 0, false })
 		err := s.connect(ctx)
 		if s.isClosed() || ctx.Err() != nil {
 			return
 		}
 		if err == nil {
-			// Connected, and the shell ran until it ended.
-			attempt = 0
-			lost := s.serve(ctx)
+			connected := time.Now()
+			exit, lost := s.serve(ctx)
 			if s.isClosed() {
 				return
 			}
 			if lost == nil {
-				s.setStatus(func(st *Status) { st.State, st.Err = Exited, nil })
+				s.setStatus(func(st *Status) {
+					st.State, st.Err, st.ExitCode, st.HasExitCode = Exited, nil, exit.code, exit.ok
+				})
+				if s.OnExit != nil {
+					s.OnExit(s.Status())
+				}
 				return
+			}
+			// Only a connection that lasted a full default backoff
+			// window is stable. Repeated short sessions share a budget.
+			if time.Since(connected) >= defaultMaxBackoff {
+				attempt = 0
 			}
 			err = lost
 			if !s.opts.AutoReconnect {
@@ -436,15 +522,12 @@ func (s *Session) run(ctx context.Context) {
 			s.setStatus(func(st *Status) { st.State, st.Err = Failed, err })
 			return
 		}
-		attempt++
-		if attempt > s.opts.MaxAttempts {
-			s.setStatus(func(st *Status) { st.State, st.Err = Disconnected, err })
+		if attempt >= s.opts.MaxAttempts {
+			s.setStatus(func(st *Status) { st.State, st.Err, st.Attempt = Disconnected, err, attempt })
 			return
 		}
-		delay := s.opts.Backoff << (attempt - 1)
-		if delay > s.opts.MaxBackoff || delay <= 0 {
-			delay = s.opts.MaxBackoff
-		}
+		attempt++
+		delay := s.opts.retryDelay(attempt)
 		retry := time.Now().Add(delay)
 		s.setStatus(func(st *Status) { st.State, st.Err, st.Attempt, st.Retry = Reconnecting, err, attempt, retry })
 		timer := time.NewTimer(delay)
@@ -461,13 +544,26 @@ func (s *Session) run(ctx context.Context) {
 
 // dial gets the session a connection: the pool's shared one, or its own.
 func (s *Session) dial(ctx context.Context) (*ssh.Client, func(), error) {
-	cfg := s.cfg
+	cfg := s.Config()
+	if cfg.RefreshAgent != nil {
+		cfg.Key, cfg.AgentSocket = cfg.RefreshAgent()
+		s.mu.Lock()
+		s.cfg.Key, s.cfg.AgentSocket = cfg.Key, cfg.AgentSocket
+		s.mu.Unlock()
+	}
 	if len(cfg.Jumps) > 0 {
 		cfg.Progress = func(hop string) {
 			s.setStatus(func(st *Status) { st.Hop = hop })
 			if s.cfg.Progress != nil {
 				s.cfg.Progress(hop)
 			}
+		}
+	}
+	if run := cfg.PreConnect; run != nil {
+		cfg.PreConnect = func(ctx context.Context) error {
+			s.setStatus(func(st *Status) { st.PreConnect = true })
+			defer s.setStatus(func(st *Status) { st.PreConnect = false })
+			return run(ctx)
 		}
 	}
 	defer s.setStatus(func(st *Status) { st.Hop = "" })
@@ -537,7 +633,7 @@ func (s *Session) connect(ctx context.Context) error {
 		release()
 		return context.Canceled
 	}
-	s.client, s.release, s.shell, s.stdin, s.tagged = client, release, shell, &serializedInput{WriteCloser: stdin, enters: &s.enters}, tagged
+	s.client, s.release, s.shell, s.stdin, s.tagged = client, release, shell, &serializedInput{WriteCloser: stdin, enters: &s.enters, userEnters: &s.userEnters, inAt: &s.inAt}, tagged
 	s.status.State, s.status.Err, s.status.Attempt = Connected, nil, 0
 	s.status.Connects++
 	s.mu.Unlock()
@@ -680,17 +776,20 @@ func (s *Session) enterShell(ctx context.Context, client *ssh.Client, shell *ssh
 		now := time.Now()
 		at := s.outAt.Load()
 		if (at != 0 && now.Sub(time.Unix(0, at)) >= dirQuiet) || now.Sub(start) >= dirWait {
-			_ = in.send([]byte(line))
+			_ = in.sendInternal([]byte(line))
 			return
 		}
 	}
 }
 
-// cdLine is the line changing a shell to dir, single-quoted as POSIX
-// shells and fish read it, with "~" left to the shell to expand.
+// cdLine is the line changing a shell to dir (CdCommand).
 // Its leading space keeps it out of the history of shells that ignore
 // such lines.
-func cdLine(dir string) string {
+func cdLine(dir string) string { return " " + CdCommand(dir) + "\r" }
+
+// CdCommand is the command changing a shell to dir, single-quoted as POSIX
+// shells and fish read it, with "~" left to the shell to expand.
+func CdCommand(dir string) string {
 	arg := ShellQuote(dir)
 	switch {
 	case dir == "~":
@@ -698,7 +797,7 @@ func cdLine(dir string) string {
 	case strings.HasPrefix(dir, "~/"):
 		arg = "~/" + ShellQuote(dir[2:])
 	}
-	return " cd " + arg + "\r"
+	return "cd " + arg
 }
 
 // ShellQuote is s as one word for a POSIX shell: single-quoted, each
@@ -706,9 +805,10 @@ func cdLine(dir string) string {
 // same unless s holds a backslash.
 func ShellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// serve waits for the shell to end. It returns nil when the shell exited
-// and the error when the connection was lost.
-func (s *Session) serve(ctx context.Context) error {
+// serve waits for the shell to end. It returns nil, with the code the
+// shell exited with when it is known, when the shell exited and the error
+// when the connection was lost.
+func (s *Session) serve(ctx context.Context) (exitStatus, error) {
 	s.mu.Lock()
 	client, shell, stream := s.client, s.shell, s.stream
 	s.mu.Unlock()
@@ -716,7 +816,7 @@ func (s *Session) serve(ctx context.Context) error {
 		return s.serveLocal(ctx, p)
 	}
 	if stream != nil {
-		return s.serveStream(ctx, stream)
+		return exitStatus{}, s.serveStream(ctx, stream)
 	}
 
 	lost := make(chan error, 1)
@@ -725,6 +825,11 @@ func (s *Session) serve(ctx context.Context) error {
 		return err
 	}
 	go s.keepAlive(ctx, ping, false, lost)
+	ictx, stopIdle := context.WithCancel(ctx)
+	defer stopIdle()
+	if shell != nil {
+		go s.idleLoop(ictx)
+	}
 	waited := make(chan error, 1)
 	if shell != nil {
 		go func() { waited <- shell.Wait() }()
@@ -733,14 +838,19 @@ func (s *Session) serve(ctx context.Context) error {
 	go func() { connDone <- client.Wait() }()
 
 	var err error
+	var exit exitStatus
 	shellWaited := false
 	select {
 	case err = <-waited:
 		shellWaited = true
-		var exit *ssh.ExitError
-		if err == nil || errors.As(err, &exit) {
-			err = nil
-		} else if err == io.EOF || errors.As(err, new(*ssh.ExitMissingError)) {
+		var ee *ssh.ExitError
+		switch {
+		case err == nil:
+			exit = exitStatus{0, true}
+		case errors.As(err, &ee):
+			// A signal without a code is 128 plus its number (x/crypto).
+			exit, err = exitStatus{ee.ExitStatus(), true}, nil
+		case err == io.EOF || errors.As(err, new(*ssh.ExitMissingError)):
 			err = errConnectionLost
 		}
 	case err = <-lost:
@@ -782,7 +892,7 @@ func (s *Session) serve(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	}
-	return err
+	return exit, err
 }
 
 var errConnectionLost = errors.New("session: connection lost (EOF)")
