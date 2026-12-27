@@ -332,7 +332,7 @@ func TestAIPaneNarrow(t *testing.T) {
 			t.Errorf("wide pane misses %q: %q", s, tt.Texts())
 		}
 	}
-	tt.Resize(320, 600) // a pane under aiShortWidth/aiHeadWidth with floating sidebar hidden
+	tt.Resize(300, 600) // matches upstream's 540px with 240px sidebar so both split buttons fold into More Actions on all platforms
 	frame(tt)
 	frame(tt)
 	if w := a.paneBounds[a.focused().id].W; w >= aiHeadWidth {
